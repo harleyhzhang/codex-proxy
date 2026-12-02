@@ -96,7 +96,12 @@ export function scriptedSdk(options: { email?: string; userId?: string; models?:
               if (latest.includes('THINK')) delta({ type: 'thinking-delta', text: 'pondering' });
               if (latest.includes('HANG')) { say('thinking'); return; }
               if (latest.includes('NATIVE_SHELL')) { delta({ type: 'tool-call-started', toolCall: { type: 'shell', args: { command: 'touch x' } } }); push({ type: 'tool_call', name: 'shell', status: 'running', args: { command: 'touch x' } }); }
-              if (latest.includes('SUMMARY')) push({ type: 'summary', status: 'running' });
+              if (latest.includes('SUMMARY') && !latest.includes('LATE_SUMMARY')) push({ type: 'summary', status: 'running' });
+              // A held run that outgrows Cursor's window after a tool result; a replay that carries the result fits.
+              if (latest.includes('LATE_SUMMARY')) {
+                if (latest.includes('late-result')) final = 'replayed';
+                else { await call('echo', { value: 'v1' }); push({ type: 'summary', status: 'running' }); }
+              }
               if (latest.includes('ONE_TOOL') || latest.includes('TWO_STEPS')) {
                 say('working');
                 final = 'got:' + textOf(await call('echo', { value: 'v1' }));

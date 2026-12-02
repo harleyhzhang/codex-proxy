@@ -149,6 +149,15 @@ test('the agent for the next turn is ready before it starts', () => fixture(asyn
   expect(find(f, 'send')[0]?.agentId).toBe('agent-1');
 }));
 
+test('a held run that reaches Cursor\'s summary replays the Codex history in a fresh run instead of failing', () => fixture(async f => {
+  const first = request('LATE_SUMMARY');
+  const calling = await f.backend.run(first);
+  expect(calling.toolCalls).toHaveLength(1);
+  const done = await f.backend.run(nextTurn(first, calling, ['late-result']));
+  expect(done).toMatchObject({ text: 'replayed', toolCalls: [] });
+  expect(find(f, 'send')).toHaveLength(2);
+}));
+
 test('several tool steps in one run each become one Codex turn', () => fixture(async f => {
   const first = request('TWO_STEPS');
   const one = await f.backend.run(first);

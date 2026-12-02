@@ -389,7 +389,17 @@ class CursorRuntime {
         session = await this.startRun(request, selection, signature, combined, sink);
       }
       setupMs = performance.now() - started;
-      const step = await session.run.next(combined);
+      let step: Awaited<ReturnType<NativeRun['next']>>;
+      try { step = await session.run.next(combined); } catch (error) {
+        // A held run keeps everything Cursor saw (its thinking, unsanitized results), so it can reach
+        // Cursor's own summarization while Codex's history still fits. Replay that history in a fresh run;
+        // only a fresh run that overflows is a real context overflow.
+        if (!continuation || !(error instanceof BackendError) || error.code !== 'context_length_exceeded' || sink?.started || signal?.aborted) throw error;
+        logSafe('cursor-overflow-replay', {});
+        await this.endRun(session, 'Cursor run reached its context limit; replaying');
+        session = await this.startRun(request, selection, signature, combined, sink);
+        step = await session.run.next(combined);
+      }
       calls = step.calls.length;
       const inputTokens = Math.max(estimateVisibleTokens(requestToPrompt(request)), usageTokens(step.usage)?.input ?? 0);
       const outputTokens = Math.max(estimateVisibleTokens(step.text + JSON.stringify(step.calls)), usageTokens(step.usage)?.output ?? 0);
