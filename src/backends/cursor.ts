@@ -23,8 +23,9 @@ const CURSOR_MODELS = {
   // `context` is the Cursor model parameter requested (the largest each model offers); `window` is what
   // the catalog advertises to Codex so compaction happens at the real limit, not an artificial 200K.
   // Kimi exposes no context parameter and its limit is unverified, so it keeps the 200K default.
-  // Kimi K3 is not a vision model on Cursor: a probed image arrives as an on-disk asset path only (2026-10-13).
-  'kimi-k3': { name: 'Kimi K3', efforts: ['low', 'high', 'max'], parameter: 'reasoning', context: '', window: 200_000, vision: false, fast: false },
+  // Kimi K3 reads inline images through the SDK (random-text OCR probe exact at high and max, 2026-12-02);
+  // an October 13 probe had only seen an on-disk asset path.
+  'kimi-k3': { name: 'Kimi K3', efforts: ['low', 'high', 'max'], parameter: 'reasoning', context: '', window: 200_000, vision: true, fast: false },
   // Grok 4.7: Cursor discovery lists a 500k context, but a run requested at 500k never reaches
   // RUN_LIFECYCLE_STATUS_FINISHED (probed 2026-10-13, text-only prompt); 256k is the largest that works.
   'grok-4.7': { name: 'Grok 4.7', efforts: ['low', 'medium', 'high', 'xhigh'], parameter: 'reasoning_effort', context: '256k', window: 256_000, vision: true, fast: true },

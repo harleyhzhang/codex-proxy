@@ -276,7 +276,7 @@ test('recognized image parts travel as SDK attachments while ordinary tool metad
   expect(send?.images).toBe(3);
   expect(String(send?.text)).toContain('https://example.invalid/metadata.png');
   expect(f.backend.catalog.find(model => model.slug === 'fixture-grok-4.7')?.inputModalities).toEqual(['text', 'image']);
-  expect(f.backend.catalog.find(model => model.slug === 'fixture-kimi-k3')?.inputModalities).toEqual(['text']);
+  expect(f.backend.catalog.find(model => model.slug === 'fixture-kimi-k3')?.inputModalities).toEqual(['text', 'image']);
 }));
 
 test('a held run never continues under a rotated, exposed or foreign credential', () => fixture(async f => {
