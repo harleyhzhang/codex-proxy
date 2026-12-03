@@ -20,7 +20,9 @@ export function isAccountAuthFailure(error: unknown): boolean {
 export class AutoFailover {
   private contexts = new WeakMap<ResponsesBody, Context>();
   private queues = new Map<string, Promise<void>>();
-  constructor(private routing: AutoRouting, private admissionTimeoutMs = 150_000) {}
+  /** After `overflowAfterMs` without included room, paid usage on spent accounts serves the request:
+   * going over is allowed, failing is not; the wait keeps the overage small (Harley, Dec 3). */
+  constructor(private routing: AutoRouting, private admissionTimeoutMs = 150_000, private overflowAfterMs = 10_000) {}
 
   private async bounded<T>(signal: AbortSignal | undefined, work: (signal: AbortSignal) => Promise<T>): Promise<T> {
     const controller = new AbortController();
@@ -39,12 +41,15 @@ export class AutoFailover {
   private async selectAvailable(auto: string, conversation?: string, signal?: AbortSignal) {
     let refreshed = false;
     let waitingForUsage = false;
+    const started = Date.now();
     for (;;) {
       signal?.throwIfAborted();
-      const selected = this.routing.router.resolve(auto, conversation);
+      const overflow = Date.now() - started >= this.overflowAfterMs;
+      const selected = this.routing.router.resolve(auto, conversation, overflow);
       if (selected.scores.some(s => s.usable)) {
         if (waitingForUsage) logSafe('smart-route-usage-recovered', { auto });
-        return selected;
+        if (overflow && selected.scores.some(s => s.paid && s.usable)) logSafe('smart-route-overflow', { auto, slug: selected.slug, waited_ms: Date.now() - started });
+        return { ...selected, overflow };
       }
       if (!refreshed && this.routing.refreshUsage) {
         logSafe('smart-route-refresh', { auto });
@@ -59,6 +64,12 @@ export class AutoFailover {
         await this.routing.router.waitForCapacity(signal);
         if (this.routing.refreshUsage) await abortable(this.routing.refreshUsage(), signal);
         continue;
+      }
+      // Nothing to wait for (logins broken, budgets spent): overflow now rather than fail.
+      const paid = overflow ? undefined : this.routing.router.resolve(auto, conversation, true);
+      if (paid?.scores.some(s => s.usable)) {
+        logSafe('smart-route-overflow', { auto, slug: paid.slug, waited_ms: Date.now() - started });
+        return { ...paid, overflow: true };
       }
       for (const score of selected.scores) logSafe('smart-route-blocked', { auto, account: score.usage, reason: score.reason, reservations: pressure });
       throw new BackendError(`No eligible account is available for this model. ${selected.scores.map(s => `${s.slug}: ${s.reason}`).join('; ')}.`);
@@ -79,10 +90,10 @@ export class AutoFailover {
     try {
       await abortable(previous, signal);
       for (;;) {
-        await this.select(context.auto, context.conversation, signal);
+        const { overflow } = await this.select(context.auto, context.conversation, signal);
         signal?.throwIfAborted();
         // Other auto routes can share this account: recheck and reserve without yielding.
-        const selected = this.routing.router.resolve(context.auto, context.conversation);
+        const selected = this.routing.router.resolve(context.auto, context.conversation, overflow);
         const score = selected.scores.find(s => s.slug === selected.slug && s.usable);
         if (score) return { slug: selected.slug, finish: this.routing.router.reserve(selected.slug, score.paid) };
       }

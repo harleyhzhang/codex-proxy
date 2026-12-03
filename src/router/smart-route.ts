@@ -95,8 +95,19 @@ export function scoreCandidate(c: Candidate, snap: UsageSnapshot | undefined, no
 }
 
 /** Best usable candidate; ties keep list order. All blocked: a placeholder slug; dispatch must check its usable score. */
-export function rank(candidates: Candidate[], snaps: Record<string, UsageSnapshot | undefined>, now: number, p: SmartPolicy = DEFAULT_POLICY): { pick: string; scores: Score[] } {
+export function rank(candidates: Candidate[], snaps: Record<string, UsageSnapshot | undefined>, now: number, p: SmartPolicy = DEFAULT_POLICY, overflow = false): { pick: string; scores: Score[] } {
   let scores = candidates.map(c => scoreCandidate(c, snaps[c.usage], now, p));
+  // Overflow: no included room is free (held by in-flight work or unverified) and the caller has already
+  // waited. Paid usage then runs on accounts whose own included budget is verified spent instead of
+  // failing the request; accounts with included room left are never billed.
+  if (overflow && !scores.some(s => s.usable)) {
+    const paid = candidates.map((c, i) => {
+      const snap = snaps[c.usage];
+      return snap && !usageProblem(snap, now, p) && snap.windows.some(w => w.used >= 1) ? creditScore(c, snap, now, p) : scores[i]!;
+    });
+    const currencies = new Set(paid.filter(s => s.usable).map(s => snaps[s.usage]!.credits?.currency ?? 'USD'));
+    if (currencies.size <= 1 && paid.some(s => s.usable)) scores = paid;
+  }
   // A busy/stale/unauthenticated pool is not evidence that every included budget is spent.
   if (!scores.some(s => s.usable) && candidates.every(c => {
     const snap = snaps[c.usage];
@@ -208,13 +219,13 @@ export class SmartRouter {
   }
 
   /** Concrete slug for this request, and whether the conversation just moved to another account. */
-  resolve(model: string, conversation?: string): { slug: string; switched: boolean; scores: Score[] } {
+  resolve(model: string, conversation?: string, overflow = false): { slug: string; switched: boolean; scores: Score[] } {
     const candidates = this.config.routes[model]!;
     const now = this.clock();
     const snaps = this.budgetedSnapshots();
     const key = conversation ? `${model}\u0000${conversation}` : undefined;
     const held = key ? this.sticky.get(key) : undefined;
-    const ranked = rank(candidates, snaps, now, this.config.policy);
+    const ranked = rank(candidates, snaps, now, this.config.policy, overflow);
     let slug = ranked.pick;
     if (held && now - held.at < this.config.policy.idleRepickSec) {
       const current = ranked.scores.find(s => s.slug === held.slug);

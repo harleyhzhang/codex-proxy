@@ -125,3 +125,20 @@ test('fresh provider credit permission keeps paid work moving when spend telemet
   snaps.preferred.creditAccess.allowed = false;
   expect(rank(candidates, snaps, now).pick).toBe('team-opus');
 });
+
+test('overflow: when included room is only held by in-flight work, spent accounts bill paid usage instead of failing', () => {
+  const snaps = exhausted();
+  snaps.team = snapshot(0.93);
+  snaps.team.windows[0]!.reserved = 0.08; // parallel chats hold the last included room
+  expect(rank(candidates, snaps, now).scores.every(s => !s.usable)).toBe(true);
+  const result = rank(candidates, snaps, now, DEFAULT_POLICY, true);
+  expect(result.pick).toBe('preferred-opus');
+  expect(result.scores.find(s => s.slug === 'preferred-opus')).toMatchObject({ paid: true, usable: true });
+  // the account with included room left is never billed, and personal (no credit weight) stays out
+  expect(result.scores.find(s => s.slug === 'team-opus')!.paid).toBeUndefined();
+  expect(result.scores.find(s => s.slug === 'personal-opus')!.usable).toBe(false);
+  // free included room still wins over overflow
+  snaps.team.windows[0]!.reserved = 0;
+  expect(rank(candidates, snaps, now, DEFAULT_POLICY, true)).toMatchObject({ pick: 'team-opus' });
+  expect(rank(candidates, snaps, now, DEFAULT_POLICY, true).scores.some(s => s.paid)).toBe(false);
+});
