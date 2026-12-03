@@ -20,7 +20,7 @@ export function isAccountAuthFailure(error: unknown): boolean {
 export class AutoFailover {
   private contexts = new WeakMap<ResponsesBody, Context>();
   private queues = new Map<string, Promise<void>>();
-  constructor(private routing: AutoRouting, private admissionTimeoutMs = 60_000) {}
+  constructor(private routing: AutoRouting, private admissionTimeoutMs = 150_000) {}
 
   private async bounded<T>(signal: AbortSignal | undefined, work: (signal: AbortSignal) => Promise<T>): Promise<T> {
     const controller = new AbortController();

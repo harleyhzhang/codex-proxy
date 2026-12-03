@@ -185,6 +185,11 @@ export function startRouter(options: RouterOptions) {
         if (!account) return Promise.reject(new Error('Usage profile is not configured'));
         return account.readUsage();
       },
+      probeClaudeLimits: configDir => {
+        const account = claudeProfiles.find(account => account.options.configDir === configDir);
+        if (!account) return Promise.reject(new Error('Usage profile is not configured'));
+        return account.probeLimits();
+      },
     }).start()
     : undefined;
   const smart = options.autoRouting?.router ?? (smartConfig && usagePoller ? new SmartRouter(smartConfig, () => usagePoller.snapshots()) : undefined);

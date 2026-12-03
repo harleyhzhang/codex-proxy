@@ -401,6 +401,17 @@ export class ClaudeAccount {
     }
   }
 
+  /** When the usage endpoint is rate limited, a one-token request still returns the unified limit
+   * headers; tracking them refreshes this account's snapshot so routing is not frozen on stale data. */
+  async probeLimits(): Promise<boolean> {
+    const token = await this.authorize();
+    const response = await fetch(`${this.api}/v1/messages?beta=true`, { method: 'POST', headers: this.headers(token, { 'content-type': 'application/json' }),
+      body: JSON.stringify({ model: MODEL_ALIASES.haiku, max_tokens: 1, system: [{ type: 'text', text: IDENTITY }], messages: [{ role: 'user', content: '.' }] }), signal: AbortSignal.timeout(15_000) });
+    this.track(response.headers);
+    await response.body?.cancel();
+    return rateLimitInfo(response.headers) !== undefined;
+  }
+
   /** A chat opening refreshes and verifies the login ahead of its first turn. Never throws. */
   prewarm(): void { void this.authorize().catch(() => {}); }
 

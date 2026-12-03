@@ -128,8 +128,9 @@ export class UsagePoller {
   private lastAttempt = 0;
   private lastAdmissionRefresh = 0;
   private failures = new Map<string, { count: number; retryAt: number }>();
+  private probes = new Map<string, number>();
   constructor(private sources: Record<string, UsageSource>, private stateDir: string, private intervalMs = 5 * 60_000,
-    private options: { readClaudeUsage?: (configDir: string) => Promise<unknown>; authFailureCommand?: string[]; authRecoveryCommand?: string[] } = {}) {
+    private options: { readClaudeUsage?: (configDir: string) => Promise<unknown>; probeClaudeLimits?: (configDir: string) => Promise<unknown>; authFailureCommand?: string[]; authRecoveryCommand?: string[] } = {}) {
     try { const saved: unknown = JSON.parse(readFileSync(join(stateDir, 'usage-snapshots.json'), 'utf8')); if (isRecord(saved)) this.polled = saved as Record<string, UsageSnapshot>; } catch {}
     try {
       const saved: unknown = JSON.parse(readFileSync(join(stateDir, 'account-health.json'), 'utf8'));
@@ -200,11 +201,22 @@ export class UsagePoller {
     return this.polling ??= this.pollOnce().finally(() => { this.polling = undefined; });
   }
 
+  /** A rate-limited usage endpoint must not freeze an account on stale data: a one-token request
+   * returns the same unified limits in its headers (written to the account's router snapshot). */
+  private async probe(id: string, source: UsageSource): Promise<void> {
+    if (source.kind !== 'claude' || !source.routerSnapshot || !this.options.probeClaudeLimits || this.unhealthy[id]) return;
+    const now = Date.now();
+    if (now - (this.probes.get(id) ?? 0) < 120_000) return;
+    this.probes.set(id, now);
+    try { const ok = await this.options.probeClaudeLimits(source.configDir); logSafe('usage-probe', { account: id, ok: ok !== false }); }
+    catch (error) { logSafe('usage-probe', { account: id, ok: false, authentication: error instanceof AccountAuthenticationError }); }
+  }
+
   private async pollOnce(): Promise<void> {
     const now = Math.floor(Date.now() / 1000);
     this.lastAttempt = now;
     await Promise.all(Object.entries(this.sources).map(async ([id, source]) => {
-      if ((this.failures.get(id)?.retryAt ?? 0) > Date.now()) return;
+      if ((this.failures.get(id)?.retryAt ?? 0) > Date.now()) { await this.probe(id, source); return; }
       const health = this.unhealthy[id];
       try {
         let snap: UsageSnapshot | undefined;
@@ -231,6 +243,7 @@ export class UsagePoller {
         // Admission callers share this per-account backoff. A storm of chats must not prolong a 429.
         const delay = Math.max(Math.min(300_000, (error instanceof UsageLookupError && error.status === 429 ? 60_000 : 5000) * 2 ** Math.min(count - 1, 6)), error instanceof UsageLookupError ? error.retryAfterMs ?? 0 : 0);
         this.failures.set(id, { count, retryAt: Date.now() + delay });
+        if (error instanceof UsageLookupError) await this.probe(id, source);
         logSafe('usage-poll', { account: id, failed: true, status: error instanceof UsageLookupError ? error.status : undefined,
           failure: error instanceof AccountAuthenticationError ? 'authentication' : error instanceof UsageLookupError ? 'http' : 'unavailable', retry_ms: delay, at: now });
       }

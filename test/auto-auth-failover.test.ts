@@ -659,3 +659,25 @@ test('persistent telemetry failure bounds selection and all FIFO waiters without
     expect(attempts).toBe(1);
   } finally { await f.close(); }
 });
+
+test('a rate-limited Claude usage endpoint probes inference limits instead of freezing on stale data', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'usage-probe-'));
+  const source = { team: { kind: 'claude' as const, configDir: '/fixture', routerSnapshot: 'team.json' } };
+  let probes = 0;
+  try {
+    const poller = new UsagePoller(source, dir, 1000, {
+      readClaudeUsage: async () => { throw new UsageLookupError(429, null); },
+      probeClaudeLimits: async () => {
+        probes++;
+        await Bun.write(join(dir, 'team.json'), JSON.stringify({ updated_at: Date.now() / 1000, overage_status: 'allowed', seven_day: { used_percent: 99, window_minutes: 10080, resets_at: Date.now() / 1000 + 3600 } }));
+        return true;
+      },
+    });
+    await poller.poll();
+    expect(probes).toBe(1);
+    expect(poller.snapshots().team?.windows.find(w => w.name === 'seven_day')?.used).toBe(0.99);
+    expect(poller.snapshots().team?.overage).toBe(true);
+    await poller.poll(); // backoff and probe throttle: no probe storm
+    expect(probes).toBe(1);
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
