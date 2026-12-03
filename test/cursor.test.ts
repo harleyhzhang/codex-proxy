@@ -1,5 +1,5 @@
-import { describe, expect, test } from 'bun:test';
-import { cursorFailure, cursorSelection, misaddressedCodexTool, finishedRun, assertCursorIdentity, verifyCursorProfile, sanitizeCursorInput, CursorError } from '../src/backends/cursor';
+import { describe, expect, setSystemTime, test } from 'bun:test';
+import { cursorFailure, cursorSelection, misaddressedCodexTool, finishedRun, assertCursorIdentity, verifyCursorProfile, sanitizeCursorInput, CursorError, SDK_CATALOG_ENV } from '../src/backends/cursor';
 import { ProxyTransportError } from '../src/transport';
 
 test('Cursor sanitizer drops encrypted reasoning and compaction items, keeps inline images and replaces other media instead of refusing the turn',()=>{
@@ -121,6 +121,20 @@ test('Cursor shares concurrent account discovery and invalidates it for changed 
  await verifyCursorProfile(pins,'cache-key-one',lookupsFrom(rpc));expect(lookups).toBe(2);
  await verifyCursorProfile(pins,'cache-key-two',lookupsFrom(rpc));expect(lookups).toBe(4);
  await expect(verifyCursorProfile({...pins,expectedEmail:'different@example.com'},'cache-key-one',lookupsFrom(rpc))).rejects.toThrow();expect(lookups).toBe(5);
+});
+test('Cursor serves the last verified catalog through a rate-limited refresh and hands it to the SDK',async()=>{
+ const pins={expectedEmail:'stale@example.com',expectedUserId:'13'};let calls=0;let limited=false;
+ const items=[{id:'kimi-k3',parameters:[]}];
+ const lookups={me:async()=>{calls++;if(limited)throw cursorFailure(Object.assign(new Error('You have exceeded the rate limit'),{name:'RateLimitError',status:429,code:'rate_limit_exceeded'}));return {userEmail:pins.expectedEmail,userId:'13'}},models:async()=>items};
+ try{
+  expect(await verifyCursorProfile(pins,'stale-key',lookups)).toEqual(items);
+  expect(JSON.parse(process.env[SDK_CATALOG_ENV]!)[0].id).toBe('kimi-k3');
+  setSystemTime(new Date(Date.now()+31*60_000));limited=true;
+  expect(await verifyCursorProfile(pins,'stale-key',lookups)).toEqual(items);
+  const after=calls;expect(await verifyCursorProfile(pins,'stale-key',lookups)).toEqual(items);expect(calls).toBe(after);
+  setSystemTime(new Date(Date.now()+25*60*60_000));
+  await expect(verifyCursorProfile(pins,'stale-key',lookups)).rejects.toThrow('usage limit');
+ }finally{setSystemTime()}
 });
 test('Cursor never caches failed identity checks',async()=>{
  const pins={expectedEmail:'fail-cache@example.com',expectedUserId:'12'};let count=0;

@@ -159,7 +159,7 @@ export function cursorFailure(error: unknown): Error {
   const detail = [status, code].filter(Boolean).join(', ');
   logSafe('cursor-refused', { name: name.replace(/[^A-Za-z]/g, '').slice(0, 40), status: record.status ?? null, code: code || null, retryable: record.isRetryable === true });
   if (name === 'AuthenticationError') return new CursorError(`Cursor rejected the SDK login${detail ? ` (${detail})` : ''}; sign in again`);
-  if (name === 'RateLimitError') return new CursorError(`Cursor usage limit reached${detail ? ` (${detail})` : ''}${message ? `: ${message}` : ''}`);
+  if (name === 'RateLimitError') return Object.assign(new CursorError(`Cursor usage limit reached${detail ? ` (${detail})` : ''}${message ? `: ${message}` : ''}`), { rateLimited: true });
   return new CursorError(`Cursor refused the request${detail ? ` (${detail})` : ''}${message ? `: ${message}` : ''}`, record.isRetryable === true || (typeof record.status === 'number' && record.status >= 500));
 }
 
@@ -168,11 +168,26 @@ export function assertCursorIdentity(value: unknown, options: Pick<CursorOptions
 }
 
 // Account/catalog lookups have a much lower rate limit than agent inference. Validate once per
-// credential and pins, share concurrent lookups, and refresh after five minutes. A rotated key or
+// credential and pins, share concurrent lookups, and refresh after thirty minutes. A rotated key or
 // changed identity pin never reuses another account's proof. Server access policy remains decisive.
 type CursorLookups = { me(): Promise<unknown>; models(): Promise<unknown> };
 type CursorProfileProof = { expires: number; value: Promise<unknown[]>; cancelled: boolean };
 const profileCache = new Map<string, CursorProfileProof>();
+// The last verified catalog per credential. A rate-limited refresh keeps serving it (the catalog
+// rarely changes) instead of failing every turn and retrying into the same per-minute limit.
+const lastGoodProfile = new Map<string, { at: number; models: unknown[] }>();
+const PROFILE_TTL_MS = 30 * 60_000;
+const PROFILE_STALE_MS = 24 * 60 * 60_000;
+export const SDK_CATALOG_ENV = 'CURSOR_SDK_LOCAL_MODEL_CATALOG_JSON';
+/**
+ * Hands the verified catalog to the SDK. Without it every Agent.create (one per turn, for the spare)
+ * calls GET /v1/models itself, which Cursor limits to 30 a minute per key.
+ */
+export function publishSdkCatalog(models: unknown[]): void {
+  const items = models.filter(isRecord).filter(item => typeof item.id === 'string');
+  if (items.length) process.env[SDK_CATALOG_ENV] = JSON.stringify(items);
+}
+export function resetCursorProfileCache(): void { profileCache.clear(); lastGoodProfile.clear(); delete process.env[SDK_CATALOG_ENV]; }
 export async function verifyCursorProfile(options: Pick<CursorOptions, 'expectedEmail' | 'expectedUserId'>, key: string, lookups: CursorLookups, signal?: AbortSignal): Promise<unknown[]> {
   signal?.throwIfAborted();
   const cacheKey = sha256(Buffer.from(key)) + '|' + options.expectedEmail + '|' + options.expectedUserId;
@@ -184,8 +199,17 @@ export async function verifyCursorProfile(options: Pick<CursorOptions, 'expected
       assertCursorIdentity(await lookups.me(), options);
       const models = await lookups.models();
       if (!Array.isArray(models)) throw new CursorError('Cursor returned an invalid model catalog');
+      lastGoodProfile.set(cacheKey, { at: Date.now(), models });
+      publishSdkCatalog(models);
       return models;
     })().catch((error: unknown) => {
+      const stale = lastGoodProfile.get(cacheKey);
+      if (isRecord(error) && error.rateLimited === true && stale && Date.now() - stale.at < PROFILE_STALE_MS) {
+        logSafe('cursor-profile-stale', { age_s: Math.round((Date.now() - stale.at) / 1000) });
+        // Retry the lookup after a minute, not on the next turn.
+        entry.expires = Date.now() + 60_000;
+        return stale.models;
+      }
       // A cancelled lookup owner's request must not poison uncancelled waiters. Only an actual abort
       // qualifies: identity/auth/quota/backend refusals retain their original terminal behaviour,
       // even if the owner also happened to cancel before the rejection was observed.
@@ -194,7 +218,7 @@ export async function verifyCursorProfile(options: Pick<CursorOptions, 'expected
       if (profileCache.get(cacheKey) === entry) profileCache.delete(cacheKey);
       throw error;
     });
-    entry = { expires: Date.now() + 300_000, value, cancelled: false };
+    entry = { expires: Date.now() + PROFILE_TTL_MS, value, cancelled: false };
     if (profileCache.size >= 32) profileCache.delete(profileCache.keys().next().value!);
     profileCache.set(cacheKey, entry);
   }
