@@ -229,7 +229,7 @@ export class UsagePoller {
         if (error instanceof AccountAuthenticationError) this.markAuthFailure(id);
         const count = (this.failures.get(id)?.count ?? 0) + 1;
         // Admission callers share this per-account backoff. A storm of chats must not prolong a 429.
-        const delay = Math.max(Math.min(300_000, 5000 * 2 ** Math.min(count - 1, 6)), error instanceof UsageLookupError ? error.retryAfterMs ?? 0 : 0);
+        const delay = Math.max(Math.min(300_000, (error instanceof UsageLookupError && error.status === 429 ? 60_000 : 5000) * 2 ** Math.min(count - 1, 6)), error instanceof UsageLookupError ? error.retryAfterMs ?? 0 : 0);
         this.failures.set(id, { count, retryAt: Date.now() + delay });
         logSafe('usage-poll', { account: id, failed: true, status: error instanceof UsageLookupError ? error.status : undefined,
           failure: error instanceof AccountAuthenticationError ? 'authentication' : error instanceof UsageLookupError ? 'http' : 'unavailable', retry_ms: delay, at: now });

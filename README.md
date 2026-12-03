@@ -641,3 +641,5 @@ responsible for following each provider's terms.
 ## License
 
 [MIT](LICENSE)
+
+Automatic account selection, including FIFO admission, waits at most 60 seconds for fresh usage or allowance before returning an actionable error. Usage endpoint HTTP 429 responses back off for at least 60 seconds, doubling up to five minutes and respecting longer Retry-After hints. Explicit account selections remain available when automatic usage telemetry is unavailable.

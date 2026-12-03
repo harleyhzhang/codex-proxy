@@ -20,10 +20,23 @@ export function isAccountAuthFailure(error: unknown): boolean {
 export class AutoFailover {
   private contexts = new WeakMap<ResponsesBody, Context>();
   private queues = new Map<string, Promise<void>>();
-  constructor(private routing: AutoRouting) {}
+  constructor(private routing: AutoRouting, private admissionTimeoutMs = 60_000) {}
+
+  private async bounded<T>(signal: AbortSignal | undefined, work: (signal: AbortSignal) => Promise<T>): Promise<T> {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(new BackendError(
+      'Automatic account selection timed out waiting for fresh usage or available allowance. Retry shortly, or select an account explicitly.',
+    )), this.admissionTimeoutMs);
+    const live = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
+    try { return await abortable(work(live), live); } finally { clearTimeout(timer); }
+  }
 
   /** Reservations and unavailable usage telemetry are backpressure, not exhausted subscriptions. */
   async select(auto: string, conversation?: string, signal?: AbortSignal) {
+    return this.bounded(signal, live => this.selectAvailable(auto, conversation, live));
+  }
+
+  private async selectAvailable(auto: string, conversation?: string, signal?: AbortSignal) {
     let refreshed = false;
     let waitingForUsage = false;
     for (;;) {
@@ -54,6 +67,10 @@ export class AutoFailover {
 
   /** FIFO admission per auto route. Release the queue as soon as room is reserved, before inference. */
   private async admit(context: Context, signal?: AbortSignal) {
+    return this.bounded(signal, live => this.admitAvailable(context, live));
+  }
+
+  private async admitAvailable(context: Context, signal?: AbortSignal) {
     const previous = this.queues.get(context.auto) ?? Promise.resolve();
     let release!: () => void;
     const gate = new Promise<void>(resolve => { release = resolve; });

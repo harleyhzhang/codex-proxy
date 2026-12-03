@@ -629,9 +629,33 @@ test('Retry-After zero uses exponential backoff rather than immediately hammerin
   });
   try {
     await poller.poll(); await poller.poll(); expect(reads).toBe(1);
+    now += 5000; await poller.poll(); expect(reads).toBe(1);
+    now += 55000; await poller.poll(); expect(reads).toBe(2);
     now += 5000; await poller.poll(); expect(reads).toBe(2);
-    now += 5000; await poller.poll(); expect(reads).toBe(2);
-    now += 5000; await poller.poll(); expect(reads).toBe(3);
+    now += 115000; await poller.poll(); expect(reads).toBe(3);
     expect(poller.snapshots().team).toBeUndefined();
   } finally { clock.mockRestore(); await rm(dir, { recursive: true, force: true }); }
+});
+
+
+test('persistent telemetry failure bounds selection and all FIFO waiters without dispatching', async () => {
+  const f = await setup();
+  try {
+    for (const snapshot of Object.values(f.poller.snapshots())) snapshot!.updatedAt = 0;
+    f.routing.refreshUsage = async () => {};
+    const failover = new AutoFailover(f.routing, 30);
+    let attempts = 0;
+    const requests = Array.from({ length: 3 }, () => {
+      const body: ResponsesBody = { model: AUTO, input: [] };
+      failover.track(body, AUTO);
+      return failover.run(body, undefined, async () => { attempts++; });
+    });
+    const outcomes = await Promise.allSettled(requests);
+    expect(outcomes.every(result => result.status === 'rejected' && String(result.reason).includes('Automatic account selection timed out'))).toBe(true);
+    expect(attempts).toBe(0);
+    for (const snapshot of Object.values(f.poller.snapshots())) snapshot!.updatedAt = Date.now() / 1000;
+    const body: ResponsesBody = { model: AUTO, input: [] }; failover.track(body, AUTO);
+    await failover.run(body, undefined, async () => { attempts++; });
+    expect(attempts).toBe(1);
+  } finally { await f.close(); }
 });
