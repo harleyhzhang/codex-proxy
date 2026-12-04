@@ -14,15 +14,17 @@ const snapshot = (used = 1, creditUsed = 0): UsageSnapshot => ({ updatedAt: now,
 });
 const exhausted = () => ({ team: snapshot(), preferred: snapshot(), personal: snapshot() });
 
-test('paid fallback is opt-in and only starts after every included budget is exhausted', () => {
+test('paid fallback is opt-in, starts after every work included budget, and precedes personal', () => {
   const snaps = exhausted();
   let result = rank(candidates, snaps, now);
   expect(result.pick).toBe('preferred-opus');
   expect(result.scores.find(s => s.slug === result.pick)).toMatchObject({ paid: true, usable: true });
-  snaps.personal = snapshot(0.9999);
-  result = rank(candidates, snaps, now);
+  snaps.personal = snapshot(0.5);
+  expect(rank(candidates, snaps, now).pick).toBe('preferred-opus');
+  // without work credits, personal (padded, never billed) is the last resort
+  result = rank(candidates.map(c => ({ ...c, creditWeight: undefined })), snaps, now);
   expect(result.pick).toBe('personal-opus');
-  expect(result.scores.some(s => s.paid)).toBe(false);
+  expect(result.scores.some(s => s.paid && s.usable)).toBe(false);
   snaps.personal = snapshot();
   expect(rank(candidates.map(c => ({ ...c, creditWeight: undefined })), snaps, now).scores.every(s => !s.usable)).toBe(true);
 });
@@ -30,7 +32,7 @@ test('paid fallback is opt-in and only starts after every included budget is exh
 test('temporary reservations, stale usage and broken logins with unspent budget never unlock paid usage', () => {
   for (const pending of [snapshot(0.5), snapshot(1), snapshot(0.5)]) {
     const snaps = exhausted();
-    snaps.personal = pending;
+    snaps.team = pending;
     if (pending.windows[0]!.used < 1) pending.windows[0]!.reserved = 0.6;
     else pending.updatedAt = now - 181;
     pending.blocked = 'authentication required';
@@ -38,9 +40,9 @@ test('temporary reservations, stale usage and broken logins with unspent budget 
     expect(result.scores.every(s => !s.usable)).toBe(true);
     expect(result.scores.some(s => s.paid)).toBe(false);
   }
-  const snaps = exhausted(); snaps.personal = snapshot(0.9999);
+  const snaps = exhausted(); snaps.team = snapshot(0.9999);
   const router = new SmartRouter({ policy: DEFAULT_POLICY, routes: { auto: candidates } }, () => snaps, () => now);
-  router.reserve('personal-opus');
+  router.reserve('team-opus');
   expect(router.resolve('auto').scores.every(s => !s.usable)).toBe(true);
   expect(router.reservationBlocked('auto')).toBe(true);
 });
@@ -75,8 +77,8 @@ test('a refreshed included allowance wins immediately over a warm paid conversat
   const snaps = exhausted();
   const router = new SmartRouter({ policy: DEFAULT_POLICY, routes: { auto: candidates } }, () => snaps, () => now);
   expect(router.resolve('auto', 'warm').slug).toBe('preferred-opus');
-  snaps.personal = snapshot(0.9999);
-  expect(router.resolve('auto', 'warm')).toMatchObject({ slug: 'personal-opus', switched: true });
+  snaps.team = snapshot(0.5);
+  expect(router.resolve('auto', 'warm')).toMatchObject({ slug: 'team-opus', switched: true });
 });
 
 test('in-flight paid reservations balance equal weighted spend while waiting for metering', () => {

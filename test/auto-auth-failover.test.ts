@@ -498,7 +498,7 @@ for (const transport of ['sse', 'ws', 'ws-stop'] as const) test(`GPT ${transport
   let now = Date.now() / 1000, calls = 0;
   const model = 'auto-gpt-6.1-sol';
   const snapshot = { updatedAt: now, windows: [{ name: 'weekly', used: 0.9999, resetsAt: null, minutes: 10080 }] };
-  const router = new SmartRouter({ policy: DEFAULT_POLICY, routes: { [model]: [{ slug: 'gpt-6.1-sol', usage: 'personal', tier: 'personal' }] } }, () => ({ personal: snapshot }), () => now);
+  const router = new SmartRouter({ policy: DEFAULT_POLICY, routes: { [model]: [{ slug: 'gpt-6.1-sol', usage: 'personal', tier: 'work' }] } }, () => ({ personal: snapshot }), () => now);
   const finish = router.reserve('gpt-6.1-sol');
   const app = await fixtureRouter({
     heartbeatMs: 5,

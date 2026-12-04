@@ -20,9 +20,18 @@ test('prefers the work account furthest under pace', () => {
   expect(r.pick).toBe('fastwhop-claude-opus-5-5');
 });
 
-test('personal is a buffer: used only when work accounts run hot', () => {
+test('personal is a padded last resort: only when no work account can serve, never at or past 90%', () => {
   expect(rank(opus, { whop: week(0.5, 3.5), fastwhop: week(0.5, 3.5), personal: week(0, 3.5) }, now).pick).toBe('whop-claude-opus-5-5');
-  expect(rank(opus, { whop: week(0.85, 3.5), fastwhop: week(0.8, 3.5), personal: week(0.1, 3.5) }, now).pick).toBe('claude-opus-5-5');
+  // hot work accounts still beat an idle personal one
+  expect(rank(opus, { whop: week(0.85, 3.5), fastwhop: week(0.8, 3.5), personal: week(0.1, 3.5) }, now).pick).toBe('fastwhop-claude-opus-5-5');
+  expect(rank(opus, { whop: week(1, 3.5), fastwhop: week(1, 3.5), personal: week(0.1, 3.5) }, now).pick).toBe('claude-opus-5-5');
+  const padded = rank(opus, { whop: week(1, 3.5), fastwhop: week(1, 3.5), personal: week(0.9, 3.5) }, now);
+  expect(padded.scores.every(s => !s.usable)).toBe(true);
+  expect(padded.pick).toBe('whop-claude-opus-5-5');
+  // work overage is preferred over personal included room
+  const over = { overage: true, credits: { enabled: true, used: 0, limit: null, observedAt: now, resetsAt: null, currency: 'USD' } };
+  const paid = opus.map(c => c.tier === 'work' ? { ...c, creditWeight: 1 } : c);
+  expect(rank(paid, { whop: week(1, 3.5, over), fastwhop: week(1, 3.5, over), personal: week(0, 3.5) }, now).pick).toBe('whop-claude-opus-5-5');
 });
 
 test('uses allowance up to the actual limit, including billed and session windows', () => {
@@ -170,7 +179,8 @@ test('dashboard allowances remain usable without double-counting a safety buffer
   const router = new SmartRouter({ policy: DEFAULT_POLICY, routes: { auto: opus } },
     () => ({ whop, fastwhop, personal: week(0.89, 15 / 24) }), () => now);
   const result = router.resolve('auto');
-  expect(result.scores.every(s => s.usable)).toBe(true);
+  expect(result.scores.filter(s => s.tier === 'work').every(s => s.usable)).toBe(true);
+  expect(result.scores.find(s => s.tier === 'personal')!.reason).toBe('fallback: work account available');
   expect(result.slug).toBe(opus[1]!.slug);
 });
 

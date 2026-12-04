@@ -34,13 +34,14 @@ export type SmartPolicy = {
   reserveFraction: number; // budget each outstanding dispatch in weekly/monthly windows
   shortReserveFraction: number; // larger safety budget for session windows
   idleRepickSec: number;  // a conversation keeps its account until idle this long (prompt cache is cold by then)
+  personalBlockAt: number; // padding: a personal account takes no new turn at or above this fraction of any window
 };
 export type SmartConfig = { policy: SmartPolicy; routes: Record<string, Candidate[]> };
 
 export const DEFAULT_POLICY: SmartPolicy = {
   personalWeight: 0.3, cap: 3, blockAt: 1, overageBlockAt: 1, shortBlockAt: 1,
   unknownScore: 1, staleAfterSec: 180, stalePenalty: 0.8, idleRepickSec: 30 * 60,
-  switchRatio: 1.25, reserveFraction: 0.02, shortReserveFraction: 0.1,
+  switchRatio: 1.25, reserveFraction: 0.02, shortReserveFraction: 0.1, personalBlockAt: 0.9,
 };
 
 export type Score = { slug: string; usage: string; tier: string; usable: boolean; headroom: number; score: number; reason: string; paid?: boolean };
@@ -94,8 +95,33 @@ export function scoreCandidate(c: Candidate, snap: UsageSnapshot | undefined, no
   return { ...base, usable: true, headroom, score: headroom * weight, reason: binding };
 }
 
-/** Best usable candidate; ties keep list order. All blocked: a placeholder slug; dispatch must check its usable score. */
+/** Personal accounts are a padded last resort (Harley, Dec 4): work included allowance, then work
+ * overage, and only when no work account can serve, a personal account still under `personalBlockAt`.
+ * Personal is never billed overage. All blocked: a placeholder slug; dispatch must check its usable score. */
 export function rank(candidates: Candidate[], snaps: Record<string, UsageSnapshot | undefined>, now: number, p: SmartPolicy = DEFAULT_POLICY, overflow = false): { pick: string; scores: Score[] } {
+  const work = candidates.filter(c => c.tier === 'work');
+  const fallback = candidates.filter(c => c.tier !== 'work');
+  if (!work.length || !fallback.length) return rankPool(candidates, snaps, now, fallback.length ? padded(p) : p, overflow);
+  const primary = rankPool(work, snaps, now, p, overflow);
+  let pick = primary.pick;
+  let others: Score[];
+  if (primary.scores.some(s => s.usable)) {
+    others = fallback.map(c => ({ ...scoreCandidate(c, snaps[c.usage], now, padded(p)), usable: false, score: 0, reason: 'fallback: work account available' }));
+  } else {
+    const second = rankPool(fallback, snaps, now, padded(p), false);
+    others = second.scores;
+    if (others.some(s => s.usable)) pick = second.pick;
+  }
+  const all = [...primary.scores, ...others];
+  return { pick, scores: candidates.map(c => all.find(s => s.slug === c.slug)!) };
+}
+
+function padded(p: SmartPolicy): SmartPolicy {
+  return { ...p, blockAt: Math.min(p.blockAt, p.personalBlockAt), overageBlockAt: Math.min(p.overageBlockAt, p.personalBlockAt), shortBlockAt: Math.min(p.shortBlockAt, p.personalBlockAt) };
+}
+
+/** Best usable candidate in one pool; ties keep list order. */
+function rankPool(candidates: Candidate[], snaps: Record<string, UsageSnapshot | undefined>, now: number, p: SmartPolicy = DEFAULT_POLICY, overflow = false): { pick: string; scores: Score[] } {
   let scores = candidates.map(c => scoreCandidate(c, snaps[c.usage], now, p));
   // Overflow: no included room is free (held by in-flight work or unverified) and the caller has already
   // waited. Paid usage then runs on accounts whose own included budget is verified spent instead of
@@ -224,7 +250,8 @@ export class SmartRouter {
   resolve(model: string, conversation?: string, overflow = false, lenient = false): { slug: string; switched: boolean; scores: Score[] } {
     const candidates = this.config.routes[model]!;
     const now = this.clock();
-    const snaps = lenient ? assumeCurrent(this.budgetedSnapshots(), now) : this.budgetedSnapshots();
+    // Personal fallback always needs fresh usage: padding is meaningless on stale numbers.
+    const snaps = lenient ? assumeCurrent(this.budgetedSnapshots(), now, new Set(candidates.filter(c => c.tier === 'work').map(c => c.usage))) : this.budgetedSnapshots();
     const key = conversation ? `${model}\u0000${conversation}` : undefined;
     const held = key ? this.sticky.get(key) : undefined;
     const ranked = rank(candidates, snaps, now, this.config.policy, overflow);
@@ -246,10 +273,10 @@ export class SmartRouter {
 /** Treat the last observation as current: a stale usage endpoint (e.g. rate limited for minutes) is not
  * evidence the account is spent (Harley, Dec 4: failing a turn over telemetry is worse than going over).
  * Windows whose reset has passed are assumed reset. Never invents a snapshot for an unseen account. */
-export function assumeCurrent(snaps: Record<string, UsageSnapshot | undefined>, now: number): Record<string, UsageSnapshot | undefined> {
+export function assumeCurrent(snaps: Record<string, UsageSnapshot | undefined>, now: number, only?: Set<string>): Record<string, UsageSnapshot | undefined> {
   const out: Record<string, UsageSnapshot | undefined> = {};
   for (const [usage, snap] of Object.entries(snaps)) {
-    if (!snap?.windows.length) { out[usage] = snap; continue; }
+    if (!snap?.windows.length || (only && !only.has(usage))) { out[usage] = snap; continue; }
     out[usage] = {
       ...snap,
       updatedAt: now,

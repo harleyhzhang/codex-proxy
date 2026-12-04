@@ -51,19 +51,24 @@ export class AutoFailover {
       signal?.throwIfAborted();
       const overflow = Date.now() - started >= this.overflowAfterMs;
       const selected = this.routing.router.resolve(auto, conversation, overflow);
-      if (selected.scores.some(s => s.usable)) {
+      const picked = (r: typeof selected) => r.scores.find(s => s.slug === r.slug && s.usable);
+      if (picked(selected)?.tier === 'work') {
         if (waitingForUsage) logSafe('smart-route-usage-recovered', { auto });
         if (overflow && selected.scores.some(s => s.paid && s.usable)) logSafe('smart-route-overflow', { auto, slug: selected.slug, waited_ms: Date.now() - started });
         return { ...selected, overflow, lenient: false };
       }
-      // Telemetry still stale after the short wait: dispatch on the last observed usage instead of
-      // holding the turn until the admission timeout. A provider refusal still fails over.
+      // Work telemetry still stale: dispatch on its last observed usage (overage on work is fine)
+      // before falling back to personal. A provider refusal still fails over.
       if (overflow) {
         const assumed = this.routing.router.resolve(auto, conversation, overflow, true);
-        if (assumed.scores.some(s => s.usable)) {
+        if (picked(assumed)?.tier === 'work') {
           logSafe('smart-route-stale-dispatch', { auto, slug: assumed.slug, waited_ms: Date.now() - started, reasons: selected.scores.map(s => `${s.slug}:${s.reason}`).join(' ') });
           return { ...assumed, overflow, lenient: true };
         }
+      }
+      if (picked(selected)) {
+        logSafe('smart-route-personal-fallback', { auto, slug: selected.slug, reasons: selected.scores.map(s => `${s.slug}:${s.reason}`).join(' ') });
+        return { ...selected, overflow, lenient: false };
       }
       if (!refreshed && this.routing.refreshUsage) {
         logSafe('smart-route-refresh', { auto });
