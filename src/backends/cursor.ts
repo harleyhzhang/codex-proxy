@@ -35,6 +35,8 @@ const CURSOR_MODELS = {
   'gemini-4-neon': { name: 'Gemini 4 Neon', efforts: ['low', 'medium', 'high', 'xhigh'], parameter: 'reasoning_effort', context: '1m', window: 1_000_000, vision: true, fast: false },
   // Same model as the ChatGPT seats serve, billed to Cursor: a second supplier when those seats are out.
   'gpt-6.2-sol': { name: 'GPT-6.2 Sol via Cursor', efforts: ['low', 'medium', 'high', 'xhigh', 'max'], parameter: 'reasoning', context: '1m', window: 1_000_000, vision: true, fast: true },
+  // GLM 5.3: Cursor lists no context parameter; vision unverified, so text only.
+  'glm-5p3': { name: 'GLM 5.3', efforts: ['low', 'high', 'max'], parameter: 'reasoning', context: '', window: 200_000, vision: false, fast: false },
 } as const;
 type CursorModel = keyof typeof CURSOR_MODELS;
 
@@ -645,7 +647,7 @@ function isCodexTool(call: unknown): boolean {
 
 export function createCursorBackend(options: CursorOptions): CursorBackend {
   if (![options.authFile, options.cwd].every(isAbsolute) || !/^[a-z][a-z0-9-]*$/.test(options.prefix) || ['gpt', 'grok', 'claude'].includes(options.prefix) || !options.expectedEmail || !options.expectedUserId) throw new Error('Cursor requires absolute paths, account identity and a model namespace');
-  const exposed: CursorModel[] = ['kimi-k3', 'grok-4.7', 'claude-opus-5-5', 'muse-wonder-1.0', 'gemini-4-neon', 'gpt-6.2-sol'];
+  const exposed: CursorModel[] = ['kimi-k3', 'grok-4.7', 'claude-opus-5-5', 'muse-wonder-1.0', 'gemini-4-neon', 'gpt-6.2-sol', 'glm-5p3'];
   const runtime = new CursorRuntime(options);
   return {
     name: `Cursor (${options.label})`, reservedPrefix: `${options.prefix}-`,

@@ -13,9 +13,17 @@ import type { UsageSnapshot, UsageWindow } from './smart-route';
 
 export type UsageSource =
   | { kind: 'codex'; home: string; binary: string }
-  | { kind: 'claude'; configDir: string; routerSnapshot?: string };
+  | { kind: 'claude'; configDir: string; routerSnapshot?: string }
+  // A supplier with no usage endpoint (a Cursor seat). Always reads as unused, so put it on a route
+  // as a `personal`-tier candidate: it serves only when every work account is unusable.
+  | { kind: 'unmetered' };
 
 const MONTH_MIN = 30 * 1440;
+
+/** The constant reading for an unmetered source: one empty window, never blocked by usage. */
+export function unmeteredSnapshot(now: number): UsageSnapshot {
+  return { updatedAt: now, windows: [{ name: 'monthly', used: 0, resetsAt: null, minutes: MONTH_MIN }] };
+}
 const num = (v: unknown) => typeof v === 'number' && Number.isFinite(v) ? v : typeof v === 'string' && v.trim() && Number.isFinite(Number(v)) ? Number(v) : undefined;
 const epoch = (v: unknown) => num(v) ?? (typeof v === 'string' && !Number.isNaN(Date.parse(v)) ? Math.floor(Date.parse(v) / 1000) : null);
 
@@ -225,7 +233,8 @@ export class UsagePoller {
       const health = this.unhealthy[id];
       try {
         let snap: UsageSnapshot | undefined;
-        if (source.kind === 'codex') snap = codexSnapshot(await nativeAccountRequest({ home: source.home, binary: source.binary, prefix: id }, 'account/rateLimits/read', {}), now);
+        if (source.kind === 'unmetered') snap = unmeteredSnapshot(now);
+        else if (source.kind === 'codex') snap = codexSnapshot(await nativeAccountRequest({ home: source.home, binary: source.binary, prefix: id }, 'account/rateLimits/read', {}), now);
         else {
           if (this.options.readClaudeUsage) snap = claudeOauthSnapshot(await this.options.readClaudeUsage(source.configDir), now);
           else {
@@ -264,6 +273,7 @@ export function loadUsageSources(raw: unknown): Record<string, UsageSource> {
     if (!isRecord(s)) continue;
     if (s.kind === 'codex' && typeof s.home === 'string') out[id] = { kind: 'codex', home: s.home, binary: typeof s.binary === 'string' ? s.binary : 'codex' };
     else if (s.kind === 'claude' && typeof s.configDir === 'string') out[id] = { kind: 'claude', configDir: s.configDir, routerSnapshot: typeof s.routerSnapshot === 'string' ? s.routerSnapshot : undefined };
+    else if (s.kind === 'unmetered') out[id] = { kind: 'unmetered' };
   }
   return out;
 }
