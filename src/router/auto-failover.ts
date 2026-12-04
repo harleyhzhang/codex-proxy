@@ -20,9 +20,10 @@ export function isAccountAuthFailure(error: unknown): boolean {
 export class AutoFailover {
   private contexts = new WeakMap<ResponsesBody, Context>();
   private queues = new Map<string, Promise<void>>();
-  /** After `overflowAfterMs` without included room, paid usage on spent accounts serves the request:
-   * going over is allowed, failing is not; the wait keeps the overage small (Harley, Dec 3). */
-  constructor(private routing: AutoRouting, private admissionTimeoutMs = 150_000, private overflowAfterMs = 10_000) {}
+  /** Without verified included room, paid usage on spent work accounts and last-observed usage on
+   * accounts whose telemetry is stale (e.g. the usage endpoint is 429ing) serve the request at once:
+   * on work accounts overage is acceptable, waiting or failing is not (Harley, Dec 3-4). */
+  constructor(private routing: AutoRouting, private admissionTimeoutMs = 150_000, private overflowAfterMs = 0) {}
 
   private async bounded<T>(signal: AbortSignal | undefined, work: (signal: AbortSignal) => Promise<T>): Promise<T> {
     const controller = new AbortController();

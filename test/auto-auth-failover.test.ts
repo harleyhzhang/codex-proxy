@@ -552,23 +552,20 @@ for (const transport of ['sse', 'ws', 'ws-stop'] as const) test(`GPT ${transport
   } finally { clearTimeout(timer); controller.abort(); ws?.close(); await app.close(); }
 });
 
-for (const transport of ['http', 'sse', 'ws'] as const) test(`${transport}: repeated usage lookup failures queue the turn until verified allowance returns`, async () => {
+for (const transport of ['http', 'sse', 'ws'] as const) test(`${transport}: a throttled usage endpoint dispatches at once on last observed usage`, async () => {
   const f = await setup(10);
-  const wait = spyOn(f.routing.router, 'waitForCapacity').mockImplementation(async () => { await Bun.sleep(5); });
   try {
     for (const snapshot of Object.values(f.poller.snapshots())) snapshot!.updatedAt -= 600;
     let refreshes = 0;
-    f.routing.refreshUsage = async () => {
-      if (++refreshes < 4) return; // Multiple throttled polls must not kill the turn.
-      f.poller.snapshots()['fixture-1']!.updatedAt = Date.now() / 1000;
-    };
-    f.providers[1]!.state.reply = () => say('TELEMETRY_RECOVERED');
-    const body = { model: AUTO, input: 'continue after telemetry outage', stream: transport === 'sse' };
+    f.routing.refreshUsage = async () => { refreshes++; };
+    for (const provider of f.providers) provider.state.reply = () => say('STALE_USAGE_DISPATCHED');
+    const started = Date.now();
+    const body = { model: AUTO, input: 'continue during telemetry outage', stream: transport === 'sse' };
     const result = transport === 'ws' ? JSON.stringify(await socketTurn(f.app, body)) : await (await post(f.app, body)).text();
-    expect(result).toContain('TELEMETRY_RECOVERED');
-    expect(refreshes).toBe(4);
-    expect(f.providers.map(p => p.messages().length)).toEqual([0, 1]);
-  } finally { wait.mockRestore(); await f.close(); }
+    expect(result).toContain('STALE_USAGE_DISPATCHED');
+    expect(Date.now() - started).toBeLessThan(3000);
+    expect(f.providers.reduce((n, p) => n + p.messages().length, 0)).toBe(1);
+  } finally { await f.close(); }
 });
 
 test('Stop cancels a stale-usage queue without dispatching or treating it as paid allowance', async () => {
@@ -580,7 +577,7 @@ test('Stop cancels a stale-usage queue without dispatching or treating it as pai
     }
     f.routing.router.config.routes[AUTO]!.forEach(c => { c.creditWeight = 1; });
     f.routing.refreshUsage = async () => {};
-    const failover = new AutoFailover(f.routing);
+    const failover = new AutoFailover(f.routing, 150_000, 60_000); // an explicit hold window, to exercise Stop
     const pending = failover.select(AUTO, undefined, controller.signal);
     setTimeout(() => controller.abort(new Error('stop waiting for usage')), 10);
     await expect(pending).rejects.toThrow('stop waiting for usage');
