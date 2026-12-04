@@ -82,6 +82,17 @@ test('parses native Codex, Claude OAuth and router snapshots', () => {
   expect(local).toMatchObject({ blocked: 'rejected', blockedUntil: now + DAY });
 });
 
+test('open-ended Codex blocks clear on the next clean reading; free plans are blocked', () => {
+  const limits = { primary: { usedPercent: 20, windowDurationMins: 300, resetsAt: now + 100 }, secondary: { usedPercent: 50, windowDurationMins: 10080, resetsAt: now + DAY }, credits: { hasCredits: true }, planType: 'team' };
+  const blocked = codexSnapshot({ ordinaryUsageAllowed: false, rateLimits: limits }, now)!;
+  expect(blocked.blocked).toBe('ordinary usage not allowed');
+  const clean = codexSnapshot({ ordinaryUsageAllowed: true, rateLimits: limits }, now + 60)!;
+  expect(mergeUsageSnapshots(blocked, clean).blocked).toBeUndefined();
+  const dated = { ...blocked, blocked: 'limit reached (primary)', blockedUntil: now + DAY };
+  expect(mergeUsageSnapshots(dated, clean).blocked).toBe('limit reached (primary)');
+  expect(codexSnapshot({ ordinaryUsageAllowed: true, rateLimits: { ...limits, planType: 'free' } }, now)!.blocked).toBe('free plan');
+});
+
 test('config loads routes and policy overrides, rejects bad slugs', () => {
   const dir = mkdtempSync(join(tmpdir(), 'smart-'));
   expect(loadSmartConfig(dir)).toBeUndefined();

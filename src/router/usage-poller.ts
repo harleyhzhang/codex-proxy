@@ -58,6 +58,8 @@ export function codexSnapshot(result: unknown, now: number): UsageSnapshot | und
   if (limits.spendControlReached === true) { snap.blocked = 'spend limit reached'; snap.blockedUntil = isRecord(individual) ? epoch(individual.resetsAt) : null; }
   else if (typeof limits.rateLimitReachedType === 'string') { snap.blocked = `limit reached (${limits.rateLimitReachedType})`; snap.blockedUntil = resets.length ? Math.max(...resets) : null; }
   if (isRecord(result) && result.ordinaryUsageAllowed === false && !snap.blocked) { snap.blocked = 'ordinary usage not allowed'; snap.blockedUntil = null; }
+  // A free plan reports usage windows and even a credit balance, but GPT models reject its requests.
+  if (limits.planType === 'free' && !snap.blocked) { snap.blocked = 'free plan'; snap.blockedUntil = null; }
   return snap;
 }
 
@@ -102,7 +104,10 @@ export function mergeUsageSnapshots(a: UsageSnapshot, b: UsageSnapshot): UsageSn
     const sameReset = old && (old.resetsAt === w.resetsAt || old.resetsAt != null && w.resetsAt != null && Math.abs(old.resetsAt - w.resetsAt) <= 1);
     windows.set(w.name, { ...w, observedAt: w.observedAt ?? newer.updatedAt, ...(sameReset ? { used: Math.max(old.used, w.used) } : {}) });
   }
-  const activeBlock = [newer, older].find(s => s.blocked && (s.blockedUntil == null || s.blockedUntil > newer.updatedAt));
+  // The newer reading owns open-ended blocks: a provider flag that clears (ordinaryUsageAllowed flips
+  // back, a plan returns) must unblock at the next poll. Only a dated older block outlives it.
+  const activeBlock = newer.blocked && (newer.blockedUntil == null || newer.blockedUntil > newer.updatedAt) ? newer
+    : older.blocked && older.blockedUntil != null && older.blockedUntil > newer.updatedAt ? older : undefined;
   return { ...newer, updatedAt: newer.updatedAt, windows: [...windows.values()],
     overage: a.overage === true || b.overage === true,
     ...(newer.credits ?? older.credits ? { credits: newer.credits ?? older.credits } : {}),
