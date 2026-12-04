@@ -30,7 +30,11 @@ export class AutoFailover {
       'Automatic account selection timed out waiting for fresh usage or available allowance. Retry shortly, or select an account explicitly.',
     )), this.admissionTimeoutMs);
     const live = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
-    try { return await abortable(work(live), live); } finally { clearTimeout(timer); }
+    try { return await abortable(work(live), live); }
+    catch (error) {
+      if (controller.signal.aborted && !signal?.aborted) logSafe('smart-route-admission-timeout', { waited_ms: this.admissionTimeoutMs });
+      throw error;
+    } finally { clearTimeout(timer); }
   }
 
   /** Reservations and unavailable usage telemetry are backpressure, not exhausted subscriptions. */
@@ -49,7 +53,16 @@ export class AutoFailover {
       if (selected.scores.some(s => s.usable)) {
         if (waitingForUsage) logSafe('smart-route-usage-recovered', { auto });
         if (overflow && selected.scores.some(s => s.paid && s.usable)) logSafe('smart-route-overflow', { auto, slug: selected.slug, waited_ms: Date.now() - started });
-        return { ...selected, overflow };
+        return { ...selected, overflow, lenient: false };
+      }
+      // Telemetry still stale after the short wait: dispatch on the last observed usage instead of
+      // holding the turn until the admission timeout. A provider refusal still fails over.
+      if (overflow) {
+        const assumed = this.routing.router.resolve(auto, conversation, overflow, true);
+        if (assumed.scores.some(s => s.usable)) {
+          logSafe('smart-route-stale-dispatch', { auto, slug: assumed.slug, waited_ms: Date.now() - started, reasons: selected.scores.map(s => `${s.slug}:${s.reason}`).join(' ') });
+          return { ...assumed, overflow, lenient: true };
+        }
       }
       if (!refreshed && this.routing.refreshUsage) {
         logSafe('smart-route-refresh', { auto });
@@ -61,7 +74,9 @@ export class AutoFailover {
       const stale = selected.scores.some(s => s.reason === 'no verified usage' || s.reason.endsWith('needs refresh'));
       if (pressure || stale && this.routing.refreshUsage) {
         if (stale && !waitingForUsage) { logSafe('smart-route-usage-wait', { auto }); waitingForUsage = true; }
-        await this.routing.router.waitForCapacity(signal);
+        // Wake at the overflow mark so stale telemetry falls through to last-observed dispatch on time.
+        const untilOverflow = this.overflowAfterMs - (Date.now() - started);
+        await this.routing.router.waitForCapacity(signal, untilOverflow > 0 ? untilOverflow : 5000);
         if (this.routing.refreshUsage) await abortable(this.routing.refreshUsage(), signal);
         continue;
       }
@@ -69,7 +84,7 @@ export class AutoFailover {
       const paid = overflow ? undefined : this.routing.router.resolve(auto, conversation, true);
       if (paid?.scores.some(s => s.usable)) {
         logSafe('smart-route-overflow', { auto, slug: paid.slug, waited_ms: Date.now() - started });
-        return { ...paid, overflow: true };
+        return { ...paid, overflow: true, lenient: false };
       }
       for (const score of selected.scores) logSafe('smart-route-blocked', { auto, account: score.usage, reason: score.reason, reservations: pressure });
       throw new BackendError(`No eligible account is available for this model. ${selected.scores.map(s => `${s.slug}: ${s.reason}`).join('; ')}.`);
@@ -77,6 +92,7 @@ export class AutoFailover {
   }
 
   /** FIFO admission per auto route. Release the queue as soon as room is reserved, before inference. */
+  /** Each select is bounded; queue time behind earlier (bounded) callers does not count against this one. */
   private async admit(context: Context, signal?: AbortSignal) {
     return this.bounded(signal, live => this.admitAvailable(context, live));
   }
@@ -90,10 +106,10 @@ export class AutoFailover {
     try {
       await abortable(previous, signal);
       for (;;) {
-        const { overflow } = await this.select(context.auto, context.conversation, signal);
+        const { overflow, lenient } = await this.select(context.auto, context.conversation, signal);
         signal?.throwIfAborted();
         // Other auto routes can share this account: recheck and reserve without yielding.
-        const selected = this.routing.router.resolve(context.auto, context.conversation, overflow);
+        const selected = this.routing.router.resolve(context.auto, context.conversation, overflow, lenient);
         const score = selected.scores.find(s => s.slug === selected.slug && s.usable);
         if (score) return { slug: selected.slug, finish: this.routing.router.reserve(selected.slug, score.paid) };
       }

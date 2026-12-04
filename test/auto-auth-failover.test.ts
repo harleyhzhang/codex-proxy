@@ -638,12 +638,12 @@ test('Retry-After zero uses exponential backoff rather than immediately hammerin
 });
 
 
-test('persistent telemetry failure bounds selection and all FIFO waiters without dispatching', async () => {
+test('persistent telemetry failure dispatches on last observed usage after the short wait', async () => {
   const f = await setup();
   try {
     for (const snapshot of Object.values(f.poller.snapshots())) snapshot!.updatedAt = 0;
     f.routing.refreshUsage = async () => {};
-    const failover = new AutoFailover(f.routing, 30);
+    const failover = new AutoFailover(f.routing, 5000, 20);
     let attempts = 0;
     const requests = Array.from({ length: 3 }, () => {
       const body: ResponsesBody = { model: AUTO, input: [] };
@@ -651,12 +651,23 @@ test('persistent telemetry failure bounds selection and all FIFO waiters without
       return failover.run(body, undefined, async () => { attempts++; });
     });
     const outcomes = await Promise.allSettled(requests);
-    expect(outcomes.every(result => result.status === 'rejected' && String(result.reason).includes('Automatic account selection timed out'))).toBe(true);
+    expect(outcomes.every(result => result.status === 'fulfilled')).toBe(true);
+    expect(attempts).toBe(3);
+  } finally { await f.close(); }
+});
+
+test('stale telemetry never dispatches to an account whose last reading is spent', async () => {
+  const f = await setup();
+  try {
+    for (const snapshot of Object.values(f.poller.snapshots())) { snapshot!.updatedAt = 0; snapshot!.windows[0]!.used = 1; snapshot!.windows[0]!.resetsAt = Date.now() / 1000 + 3600; }
+    f.routing.refreshUsage = async () => {};
+    const failover = new AutoFailover(f.routing, 100, 20);
+    let attempts = 0;
+    const body: ResponsesBody = { model: AUTO, input: [] };
+    failover.track(body, AUTO);
+    const outcome = await Promise.allSettled([failover.run(body, undefined, async () => { attempts++; })]);
+    expect(outcome[0]!.status).toBe('rejected');
     expect(attempts).toBe(0);
-    for (const snapshot of Object.values(f.poller.snapshots())) snapshot!.updatedAt = Date.now() / 1000;
-    const body: ResponsesBody = { model: AUTO, input: [] }; failover.track(body, AUTO);
-    await failover.run(body, undefined, async () => { attempts++; });
-    expect(attempts).toBe(1);
   } finally { await f.close(); }
 });
 

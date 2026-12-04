@@ -156,13 +156,13 @@ export class SmartRouter {
 
   /** Completion wakes admission immediately; periodic checks also notice provider reads/resets.
    * A cancelled caller removes its listener without cancelling other chats or their inference. */
-  waitForCapacity(signal?: AbortSignal): Promise<void> {
+  waitForCapacity(signal?: AbortSignal, maxMs = 5000): Promise<void> {
     signal?.throwIfAborted();
     return new Promise((resolve, reject) => {
       const cleanup = () => { clearTimeout(timer); this.capacityWaiters.delete(wake); signal?.removeEventListener('abort', abort); };
       const wake = () => { cleanup(); resolve(); };
       const abort = () => { cleanup(); reject(signal?.reason); };
-      const timer = setTimeout(wake, 5000);
+      const timer = setTimeout(wake, Math.max(0, Math.min(5000, maxMs)));
       this.capacityWaiters.add(wake);
       signal?.addEventListener('abort', abort, { once: true });
     });
@@ -218,11 +218,13 @@ export class SmartRouter {
     return rank(candidates, this.budgetedSnapshots(false), this.clock(), this.config.policy).scores.some(s => s.usable);
   }
 
-  /** Concrete slug for this request, and whether the conversation just moved to another account. */
-  resolve(model: string, conversation?: string, overflow = false): { slug: string; switched: boolean; scores: Score[] } {
+  /** Concrete slug for this request, and whether the conversation just moved to another account.
+   * `lenient`: usage telemetry has been unavailable past the admission wait, so the last observed
+   * numbers stand in for fresh ones. Provider refusals and hard blocks still apply. */
+  resolve(model: string, conversation?: string, overflow = false, lenient = false): { slug: string; switched: boolean; scores: Score[] } {
     const candidates = this.config.routes[model]!;
     const now = this.clock();
-    const snaps = this.budgetedSnapshots();
+    const snaps = lenient ? assumeCurrent(this.budgetedSnapshots(), now) : this.budgetedSnapshots();
     const key = conversation ? `${model}\u0000${conversation}` : undefined;
     const held = key ? this.sticky.get(key) : undefined;
     const ranked = rank(candidates, snaps, now, this.config.policy, overflow);
@@ -239,6 +241,28 @@ export class SmartRouter {
     }
     return { slug, switched: Boolean(held && held.slug !== slug), scores: ranked.scores };
   }
+}
+
+/** Treat the last observation as current: a stale usage endpoint (e.g. rate limited for minutes) is not
+ * evidence the account is spent (Harley, Dec 4: failing a turn over telemetry is worse than going over).
+ * Windows whose reset has passed are assumed reset. Never invents a snapshot for an unseen account. */
+export function assumeCurrent(snaps: Record<string, UsageSnapshot | undefined>, now: number): Record<string, UsageSnapshot | undefined> {
+  const out: Record<string, UsageSnapshot | undefined> = {};
+  for (const [usage, snap] of Object.entries(snaps)) {
+    if (!snap?.windows.length) { out[usage] = snap; continue; }
+    out[usage] = {
+      ...snap,
+      updatedAt: now,
+      windows: snap.windows.map(w => {
+        const valid = Number.isFinite(w.used) && w.used >= 0 && Number.isFinite(w.minutes) && w.minutes > 0;
+        const reset = w.resetsAt != null && Number.isFinite(w.resetsAt) && w.resetsAt <= now;
+        return { ...w, observedAt: now, ...(valid ? {} : { used: 1, minutes: Number.isFinite(w.minutes) && w.minutes > 0 ? w.minutes : 10080 }), ...(reset ? { used: 0, resetsAt: null } : {}) };
+      }),
+      ...(snap.creditAccess ? { creditAccess: { ...snap.creditAccess, observedAt: now } } : {}),
+      ...(snap.credits ? { credits: { ...snap.credits, observedAt: now } } : {}),
+    };
+  }
+  return out;
 }
 
 function num(v: unknown): number | undefined { return typeof v === 'number' && Number.isFinite(v) ? v : undefined; }
