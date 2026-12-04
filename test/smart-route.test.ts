@@ -3,7 +3,7 @@ import { mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DEFAULT_POLICY, loadSmartConfig, rank, scoreCandidate, SmartRouter, type Candidate, type UsageSnapshot } from '../src/router/smart-route';
-import { claudeOauthSnapshot, claudeRouterSnapshot, codexSnapshot, mergeUsageSnapshots } from '../src/router/usage-poller';
+import { claudeOauthSnapshot, claudeRouterSnapshot, codexSnapshot, loadUsageSources, mergeUsageSnapshots, unmeteredSnapshot } from '../src/router/usage-poller';
 
 const now = 1_800_000_000;
 const DAY = 86_400;
@@ -14,6 +14,13 @@ const opus: Candidate[] = [
   { slug: 'fastwhop-claude-opus-5-5', usage: 'fastwhop', tier: 'work' },
   { slug: 'claude-opus-5-5', usage: 'personal', tier: 'personal' },
 ];
+
+test('an unmetered Cursor backup serves only when the work seat cannot', () => {
+  expect(loadUsageSources({ cursor: { kind: 'unmetered' } })).toEqual({ cursor: { kind: 'unmetered' } });
+  const gpt: Candidate[] = [{ slug: 'whop-gpt-6.2-sol', usage: 'whop', tier: 'work' }, { slug: 'whop-cursor-gpt-6.2-sol', usage: 'cursor', tier: 'personal' }];
+  expect(rank(gpt, { whop: week(0.5, 3.5), cursor: unmeteredSnapshot(now) }, now).pick).toBe('whop-gpt-6.2-sol');
+  expect(rank(gpt, { whop: week(0.5, 3.5, { blocked: 'ordinary usage not allowed', blockedUntil: null }), cursor: unmeteredSnapshot(now) }, now).pick).toBe('whop-cursor-gpt-6.2-sol');
+});
 
 test('prefers the work account furthest under pace', () => {
   const r = rank(opus, { whop: week(0.8, 1), fastwhop: week(0.2, 3.5), personal: week(0, 3.5) }, now);
