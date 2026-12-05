@@ -17,6 +17,19 @@ export const CLIENT_TOOL_TYPES: ReadonlySet<string> = new Set([
   'tool_search',
 ]);
 
+/** OpenAI-hosted tool types a request depends on (tools and tool_choice). Only native OpenAI accounts
+ * can run these; a local backend would have to drop or refuse them. */
+export function hostedToolTypes(value: { tools?: unknown; tool_choice?: unknown }): string[] {
+  const types = new Set<string>();
+  if (Array.isArray(value.tools)) for (const tool of value.tools) {
+    const type = isRecord(tool) ? String(tool.type) : typeof tool;
+    if (!CLIENT_TOOL_TYPES.has(type)) types.add(type);
+  }
+  const choice = value.tool_choice;
+  if (isRecord(choice) && !['function', 'custom'].includes(String(choice.type))) types.add(String(choice.type));
+  return [...types];
+}
+
 export type ToolDescriptor = {
   /** The name the model must use, e.g. `namespace.tool`. */
   proxyName: string;

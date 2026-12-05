@@ -3,6 +3,7 @@
 // No model call is involved: the choice is a pure function of the latest usage snapshots and the clock.
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { BackendError } from '../backends/contract';
 import { isRecord } from '../json';
 
 /** One rolling allowance: fraction used (0..1), when it resets (unix seconds) and its length. */
@@ -36,6 +37,8 @@ export type SmartPolicy = {
   idleRepickSec: number;  // a conversation keeps its account until idle this long (prompt cache is cold by then)
   personalBlockAt: number; // padding: a personal account takes no new turn at or above this fraction of any window
 };
+/** Per-request candidate filter: a reason when the candidate cannot serve this request. */
+export type Eligibility = (candidate: Candidate) => string | undefined;
 export type SmartConfig = { policy: SmartPolicy; routes: Record<string, Candidate[]> };
 
 export const DEFAULT_POLICY: SmartPolicy = {
@@ -236,25 +239,40 @@ export class SmartRouter {
     return snaps;
   }
 
+  /** Candidates able to serve this request. None at all is a configuration gap, never a silent downgrade. */
+  private eligibleCandidates(model: string, eligible?: Eligibility): { candidates: Candidate[]; excluded: Map<string, Score> } {
+    const all = this.config.routes[model]!;
+    const excluded = new Map<string, Score>();
+    if (!eligible) return { candidates: all, excluded };
+    const candidates = all.filter(c => {
+      const reason = eligible(c);
+      if (reason) excluded.set(c.slug, { slug: c.slug, usage: c.usage, tier: c.tier, usable: false, headroom: 0, score: 0, reason });
+      return !reason;
+    });
+    if (!candidates.length) throw new BackendError(`No account on ${model} can serve this request. ${[...excluded.values()].map(s => `${s.slug}: ${s.reason}`).join('; ')}.`);
+    return { candidates, excluded };
+  }
+
   isAuto(model: unknown): model is string { return typeof model === 'string' && Object.hasOwn(this.config.routes, model); }
 
   /** Real allowance still fits the next request, but outstanding/unverified dispatches hold it. */
-  reservationBlocked(model: string): boolean {
-    const candidates = this.config.routes[model]!;
+  reservationBlocked(model: string, eligible?: Eligibility): boolean {
+    const { candidates } = this.eligibleCandidates(model, eligible);
     return rank(candidates, this.budgetedSnapshots(false), this.clock(), this.config.policy).scores.some(s => s.usable);
   }
 
   /** Concrete slug for this request, and whether the conversation just moved to another account.
    * `lenient`: usage telemetry has been unavailable past the admission wait, so the last observed
    * numbers stand in for fresh ones. Provider refusals and hard blocks still apply. */
-  resolve(model: string, conversation?: string, overflow = false, lenient = false): { slug: string; switched: boolean; scores: Score[] } {
-    const candidates = this.config.routes[model]!;
+  resolve(model: string, conversation?: string, overflow = false, lenient = false, eligible?: Eligibility): { slug: string; switched: boolean; scores: Score[] } {
+    const { candidates, excluded } = this.eligibleCandidates(model, eligible);
     const now = this.clock();
     // Personal fallback always needs fresh usage: padding is meaningless on stale numbers.
     const snaps = lenient ? assumeCurrent(this.budgetedSnapshots(), now, new Set(candidates.filter(c => c.tier === 'work').map(c => c.usage))) : this.budgetedSnapshots();
     const key = conversation ? `${model}\u0000${conversation}` : undefined;
     const held = key ? this.sticky.get(key) : undefined;
-    const ranked = rank(candidates, snaps, now, this.config.policy, overflow);
+    const best = rank(candidates, snaps, now, this.config.policy, overflow);
+    const ranked = { pick: best.pick, scores: this.config.routes[model]!.map(c => best.scores.find(s => s.slug === c.slug) ?? excluded.get(c.slug)!) };
     let slug = ranked.pick;
     if (held && now - held.at < this.config.policy.idleRepickSec) {
       const current = ranked.scores.find(s => s.slug === held.slug);

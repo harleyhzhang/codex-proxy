@@ -11,6 +11,7 @@ import { BackendError } from '../src/backends/contract';
 import { claudeOutputFormat, checkOutputFormat, outputFormat } from '../src/protocol/output-format';
 import { functionTools } from '../src/protocol/native-tools';
 import { toolSchemaIssue } from '../src/protocol/tool-schema';
+import { hostedToolTypes } from '../src/protocol/prompt';
 import { responseObject, streamResponse } from '../src/protocol/output';
 import { EMPTY_OUTPUT, type ResponsesRequest, type ResponsesBody, type ProxyOutput } from '../src/protocol/types';
 import { observeResponse } from '../src/router/response-history';
@@ -248,4 +249,11 @@ test('malformed text controls are refused consistently', () => {
   const malformed: unknown = { text: [] };
   expect(isRecord(malformed)).toBe(true);
   expect(() => outputFormat(malformed as { text: unknown })).toThrow('Unsupported text');
+});
+
+test('hosted tool needs come from tools and tool_choice', () => {
+  expect(hostedToolTypes({ tools: [{ type: 'function', name: 'f' }, { type: 'web_search' }] })).toEqual(['web_search']);
+  expect(hostedToolTypes({ tools: [{ type: 'image_generation' }], tool_choice: { type: 'image_generation' } })).toEqual(['image_generation']);
+  expect(hostedToolTypes({ tools: [{ type: 'function', name: 'f' }], tool_choice: { type: 'function', name: 'f' } })).toEqual([]);
+  expect(hostedToolTypes({ tool_choice: 'auto' })).toEqual([]);
 });
