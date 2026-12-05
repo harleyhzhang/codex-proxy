@@ -218,3 +218,15 @@ for (const minutes of [300, 10080, 43200]) test(`one final request uses the last
   snapshot.windows[0]!.used = 1;
   expect(router.resolve('auto').scores[0]!.usable).toBe(false);
 });
+
+test('a request that needs hosted tools never routes to a candidate that cannot run them', () => {
+  const gpt: Candidate[] = [{ slug: 'whop-gpt-6.2-sol', usage: 'whop', tier: 'work' }, { slug: 'whop-cursor-gpt-6.2-sol', usage: 'cursor', tier: 'personal' }];
+  const snaps = { whop: week(0.5, 3.5, { blocked: 'busy', blockedUntil: now + 60 }), cursor: unmeteredSnapshot(now) };
+  const router = new SmartRouter({ policy: DEFAULT_POLICY, routes: { 'auto-gpt-6.2-sol': gpt } }, () => snaps, () => now);
+  const native = (c: Candidate) => c.slug.includes('cursor') ? 'cannot run OpenAI-hosted tools (web_search)' : undefined;
+  expect(router.resolve('auto-gpt-6.2-sol').slug).toBe('whop-cursor-gpt-6.2-sol');
+  const hosted = router.resolve('auto-gpt-6.2-sol', undefined, false, false, native);
+  expect(hosted.slug).toBe('whop-gpt-6.2-sol');
+  expect(hosted.scores.map(s => [s.slug, s.usable, s.reason])).toEqual([['whop-gpt-6.2-sol', false, 'busy'], ['whop-cursor-gpt-6.2-sol', false, 'cannot run OpenAI-hosted tools (web_search)']]);
+  expect(() => router.resolve('auto-gpt-6.2-sol', undefined, false, false, () => 'no')).toThrow('No account on auto-gpt-6.2-sol can serve this request');
+});

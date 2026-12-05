@@ -4,14 +4,14 @@ import { ClaudeUsageLimitError } from '../backends/claude-limits';
 import { logSafe } from '../log';
 import { abortable } from '../transport';
 import type { ResponsesBody } from '../protocol/types';
-import type { SmartRouter } from './smart-route';
+import type { Eligibility, SmartRouter } from './smart-route';
 import { upstreamFailure, UpstreamStatusError } from './upstream';
 
 const QUOTA_CODES = new Set(['usage_limit_reached', 'insufficient_quota']);
 const quotaFields = (fields: { type?: string | number; code?: string | number }) => QUOTA_CODES.has(String(fields.type)) || QUOTA_CODES.has(String(fields.code));
 
 export type AutoRouting = { router: SmartRouter; authFailed: (usage: string) => void; refreshUsage?: () => Promise<void> };
-type Context = { auto: string; conversation?: string; attempted: Set<string> };
+type Context = { auto: string; conversation?: string; attempted: Set<string>; eligible?: Eligibility };
 
 export function isAccountAuthFailure(error: unknown): boolean {
   return error instanceof AccountAuthenticationError || error instanceof UpstreamStatusError && error.status === 401;
@@ -39,18 +39,18 @@ export class AutoFailover {
   }
 
   /** Reservations and unavailable usage telemetry are backpressure, not exhausted subscriptions. */
-  async select(auto: string, conversation?: string, signal?: AbortSignal) {
-    return this.bounded(signal, live => this.selectAvailable(auto, conversation, live));
+  async select(auto: string, conversation?: string, signal?: AbortSignal, eligible?: Eligibility) {
+    return this.bounded(signal, live => this.selectAvailable(auto, conversation, live, eligible));
   }
 
-  private async selectAvailable(auto: string, conversation?: string, signal?: AbortSignal) {
+  private async selectAvailable(auto: string, conversation?: string, signal?: AbortSignal, eligible?: Eligibility) {
     let refreshed = false;
     let waitingForUsage = false;
     const started = Date.now();
     for (;;) {
       signal?.throwIfAborted();
       const overflow = Date.now() - started >= this.overflowAfterMs;
-      const selected = this.routing.router.resolve(auto, conversation, overflow);
+      const selected = this.routing.router.resolve(auto, conversation, overflow, false, eligible);
       const picked = (r: typeof selected) => r.scores.find(s => s.slug === r.slug && s.usable);
       if (picked(selected)?.tier === 'work') {
         if (waitingForUsage) logSafe('smart-route-usage-recovered', { auto });
@@ -60,7 +60,7 @@ export class AutoFailover {
       // Work telemetry still stale: dispatch on its last observed usage (overage on work is fine)
       // before falling back to personal. A provider refusal still fails over.
       if (overflow) {
-        const assumed = this.routing.router.resolve(auto, conversation, overflow, true);
+        const assumed = this.routing.router.resolve(auto, conversation, overflow, true, eligible);
         if (picked(assumed)?.tier === 'work') {
           logSafe('smart-route-stale-dispatch', { auto, slug: assumed.slug, waited_ms: Date.now() - started, reasons: selected.scores.map(s => `${s.slug}:${s.reason}`).join(' ') });
           return { ...assumed, overflow, lenient: true };
@@ -76,7 +76,7 @@ export class AutoFailover {
         refreshed = true;
         continue;
       }
-      const pressure = this.routing.router.reservationBlocked(auto);
+      const pressure = this.routing.router.reservationBlocked(auto, eligible);
       const stale = selected.scores.some(s => s.reason === 'no verified usage' || s.reason.endsWith('needs refresh'));
       if (pressure || stale && this.routing.refreshUsage) {
         if (stale && !waitingForUsage) { logSafe('smart-route-usage-wait', { auto }); waitingForUsage = true; }
@@ -87,7 +87,7 @@ export class AutoFailover {
         continue;
       }
       // Nothing to wait for (logins broken, budgets spent): overflow now rather than fail.
-      const paid = overflow ? undefined : this.routing.router.resolve(auto, conversation, true);
+      const paid = overflow ? undefined : this.routing.router.resolve(auto, conversation, true, false, eligible);
       if (paid?.scores.some(s => s.usable)) {
         logSafe('smart-route-overflow', { auto, slug: paid.slug, waited_ms: Date.now() - started });
         return { ...paid, overflow: true, lenient: false };
@@ -112,10 +112,10 @@ export class AutoFailover {
     try {
       await abortable(previous, signal);
       for (;;) {
-        const { overflow, lenient } = await this.select(context.auto, context.conversation, signal);
+        const { overflow, lenient } = await this.select(context.auto, context.conversation, signal, context.eligible);
         signal?.throwIfAborted();
         // Other auto routes can share this account: recheck and reserve without yielding.
-        const selected = this.routing.router.resolve(context.auto, context.conversation, overflow, lenient);
+        const selected = this.routing.router.resolve(context.auto, context.conversation, overflow, lenient, context.eligible);
         const score = selected.scores.find(s => s.slug === selected.slug && s.usable);
         if (score) return { slug: selected.slug, finish: this.routing.router.reserve(selected.slug, score.paid) };
       }
@@ -125,8 +125,8 @@ export class AutoFailover {
     }
   }
 
-  track(body: ResponsesBody, auto: string, conversation?: string): void {
-    this.contexts.set(body, { auto, conversation, attempted: new Set() });
+  track(body: ResponsesBody, auto: string, conversation?: string, eligible?: Eligibility): void {
+    this.contexts.set(body, { auto, conversation, attempted: new Set(), ...(eligible ? { eligible } : {}) });
   }
   tracked(body: ResponsesBody): boolean { return body.generate !== false && this.contexts.has(body); }
   inherit(from: ResponsesBody, to: ResponsesBody): void {
@@ -183,9 +183,9 @@ export class AutoFailover {
           : error instanceof UpstreamStatusError && typeof error.fields.resets_at === 'number' ? error.fields.resets_at : undefined);
         // Quarantine the refused account even after output, but never replay delivered output.
         if (exposed()) throw error;
-        const { slug, scores } = this.routing.router.resolve(context.auto, context.conversation);
+        const { slug, scores } = this.routing.router.resolve(context.auto, context.conversation, false, false, context.eligible);
         if (!scores.some(s => s.slug === slug && s.usable)) {
-          if (this.routing.refreshUsage && this.routing.router.reservationBlocked(context.auto)) continue;
+          if (this.routing.refreshUsage && this.routing.router.reservationBlocked(context.auto, context.eligible)) continue;
           throw error;
         }
         if (context.attempted.has(slug)) throw error;

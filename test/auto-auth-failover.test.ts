@@ -689,3 +689,42 @@ test('a rate-limited Claude usage endpoint probes inference limits instead of fr
     expect(probes).toBe(1);
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
+
+test('hosted tools on an auto route go to a native OpenAI account, never a local backend', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'auto-hosted-'));
+  const provider = anthropicFixture();
+  const row = createClaudeAccountBackend({ ...provider.options(), configDir: join(dir, 'profile'), prefix: 'hosted', label: 'Fixture', expectedEmail: 'work@example.com', expectedOrg: 'org_work', models: ['claude-opus-5-5'] });
+  (BACKENDS as SubscriptionBackend[]).push(row.backend);
+  const local = Object.keys(row.backend.models)[0]!;
+  const model = 'auto-gpt-6.1-sol';
+  const at = Date.now() / 1000;
+  // The local candidate has far more headroom, so plain requests prefer it.
+  const snapshots = { native: { updatedAt: at, windows: [{ name: 'weekly', used: 0.8, resetsAt: null, minutes: 10080 }] }, local: { updatedAt: at, windows: [{ name: 'weekly', used: 0, resetsAt: null, minutes: 10080 }] } };
+  const router = new SmartRouter({ policy: DEFAULT_POLICY, routes: { [model]: [{ slug: 'gpt-6.1-sol', usage: 'native', tier: 'work' }, { slug: local, usage: 'local', tier: 'work' }] } }, () => snapshots);
+  const seen: ResponsesBody[] = [];
+  provider.state.reply = () => say('LOCAL');
+  const app = await fixtureRouter({
+    autoRouting: { router, authFailed: () => {} },
+    upstreamFetch: async (_url, init) => {
+      const body = JSON.parse(String(init.body)) as ResponsesBody; seen.push(body);
+      return streamResponse(responseObject(body, { ...EMPTY_OUTPUT, text: 'NATIVE' }));
+    },
+  });
+  try {
+    expect(await (await post(app, { model, input: 'plain' })).text()).toContain('LOCAL');
+    expect(await (await post(app, { model, input: 'search', tools: [{ type: 'web_search' }] })).text()).toContain('NATIVE');
+    expect(await (await post(app, { model, input: 'draw', tools: [{ type: 'image_generation' }], tool_choice: { type: 'image_generation' } })).text()).toContain('NATIVE');
+    expect(seen.map(body => [body.model, body.tools?.map(tool => tool.type)])).toEqual([['gpt-6.1-sol', ['web_search']], ['gpt-6.1-sol', ['image_generation']]]);
+    expect(provider.messages().length).toBe(1);
+    snapshots.native.windows[0]!.used = 1;
+    const refused = await post(app, { model, input: 'search', tools: [{ type: 'web_search' }] });
+    expect(refused.ok).toBe(false);
+    expect(await refused.text()).toContain('cannot run OpenAI-hosted tools (web_search)');
+    expect(provider.messages().length).toBe(1);
+  } finally {
+    await app.close();
+    (BACKENDS as SubscriptionBackend[]).splice(BACKENDS.indexOf(row.backend), 1);
+    provider.stop();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
