@@ -690,7 +690,7 @@ test('a rate-limited Claude usage endpoint probes inference limits instead of fr
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
 
-test('hosted tools on an auto route go to a native OpenAI account, never a local backend', async () => {
+test('hosted tools on an auto route prefer a native OpenAI account; only a forced one is required', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'auto-hosted-'));
   const provider = anthropicFixture();
   const row = createClaudeAccountBackend({ ...provider.options(), configDir: join(dir, 'profile'), prefix: 'hosted', label: 'Fixture', expectedEmail: 'work@example.com', expectedOrg: 'org_work', models: ['claude-opus-5-5'] });
@@ -716,10 +716,38 @@ test('hosted tools on an auto route go to a native OpenAI account, never a local
     expect(await (await post(app, { model, input: 'draw', tools: [{ type: 'image_generation' }], tool_choice: { type: 'image_generation' } })).text()).toContain('NATIVE');
     expect(seen.map(body => [body.model, body.tools?.map(tool => tool.type)])).toEqual([['gpt-6.1-sol', ['web_search']], ['gpt-6.1-sol', ['image_generation']]]);
     expect(provider.messages().length).toBe(1);
+    // An offered hosted tool is a preference: with the native account spent, the local one serves the turn.
     snapshots.native.windows[0]!.used = 1;
-    const refused = await post(app, { model, input: 'search', tools: [{ type: 'web_search' }] });
+    expect(await (await post(app, { model, input: 'search', tools: [{ type: 'web_search' }] })).text()).toContain('LOCAL');
+    expect(provider.messages().length).toBe(2);
+    // A forced hosted tool is a requirement and is refused rather than silently dropped.
+    const refused = await post(app, { model, input: 'draw', tools: [{ type: 'image_generation' }], tool_choice: { type: 'image_generation' } });
     expect(refused.ok).toBe(false);
-    expect(await refused.text()).toContain('cannot run OpenAI-hosted tools (web_search)');
+    expect(await refused.text()).toContain('cannot run OpenAI-hosted tools (image_generation)');
+    expect(provider.messages().length).toBe(2);
+  } finally {
+    await app.close();
+    (BACKENDS as SubscriptionBackend[]).splice(BACKENDS.indexOf(row.backend), 1);
+    provider.stop();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('an auto route whose accounts are all local still serves turns that merely offer hosted tools', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'auto-hosted-local-'));
+  const provider = anthropicFixture();
+  const row = createClaudeAccountBackend({ ...provider.options(), configDir: join(dir, 'profile'), prefix: 'hostedlocal', label: 'Fixture', expectedEmail: 'work@example.com', expectedOrg: 'org_work', models: ['claude-opus-5-5'] });
+  (BACKENDS as SubscriptionBackend[]).push(row.backend);
+  const local = Object.keys(row.backend.models)[0]!;
+  const model = 'auto-claude-opus-5-5';
+  const at = Date.now() / 1000;
+  const snapshots = { local: { updatedAt: at, windows: [{ name: 'weekly', used: 0.2, resetsAt: null, minutes: 10080 }] } };
+  const router = new SmartRouter({ policy: DEFAULT_POLICY, routes: { [model]: [{ slug: local, usage: 'local', tier: 'work' }] } }, () => snapshots);
+  provider.state.reply = () => say('LOCAL');
+  const app = await fixtureRouter({ autoRouting: { router, authFailed: () => {} }, upstreamFetch: async () => { throw new Error('no native account here'); } });
+  try {
+    // Codex offers web_search and image_generation on ordinary turns (Dec 5 regression).
+    expect(await (await post(app, { model, input: 'hi', tools: [{ type: 'web_search' }, { type: 'image_generation' }] })).text()).toContain('LOCAL');
     expect(provider.messages().length).toBe(1);
   } finally {
     await app.close();

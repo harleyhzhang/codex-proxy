@@ -53,11 +53,16 @@ test('a turn that forbids calls (compaction) gets no tools', () => fixture(async
   expect(find(f, 'send')[0]?.tools).toEqual([]);
 }));
 
+test('a turn that forbids parallel calls still runs with tools and asks for one call at a time', () => fixture(async f => {
+  await f.backend.run({ ...request('PLAIN'), parallel_tool_calls: false });
+  expect(f.count('send')).toBe(1);
+  expect(JSON.stringify(find(f, 'send')[0])).toContain('one tool call at a time');
+}));
+
 test.each([
   { tool_choice: 'required' },
   { tool_choice: { type: 'function', name: 'echo' } },
   { max_output_tokens: 10 },
-  { parallel_tool_calls: false },
 ])('unsupported explicit Cursor controls fail before SDK setup: %j', controls => fixture(async f => {
   await expect(f.backend.run({ ...request('PLAIN'), ...controls })).rejects.toThrow('Unsupported Cursor');
   expect(f.count('create')).toBe(0); expect(f.count('send')).toBe(0);

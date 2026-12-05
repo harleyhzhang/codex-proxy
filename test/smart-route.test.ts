@@ -2,7 +2,7 @@ import { expect, test } from 'bun:test';
 import { mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { DEFAULT_POLICY, loadSmartConfig, rank, scoreCandidate, SmartRouter, type Candidate, type UsageSnapshot } from '../src/router/smart-route';
+import { DEFAULT_POLICY, loadSmartConfig, rank, scoreCandidate, SmartRouter, type Candidate, type Eligibility, type UsageSnapshot } from '../src/router/smart-route';
 import { claudeOauthSnapshot, claudeRouterSnapshot, codexSnapshot, loadUsageSources, mergeUsageSnapshots, unmeteredSnapshot } from '../src/router/usage-poller';
 
 const now = 1_800_000_000;
@@ -229,4 +229,16 @@ test('a request that needs hosted tools never routes to a candidate that cannot 
   expect(hosted.slug).toBe('whop-gpt-6.2-sol');
   expect(hosted.scores.map(s => [s.slug, s.usable, s.reason])).toEqual([['whop-gpt-6.2-sol', false, 'busy'], ['whop-cursor-gpt-6.2-sol', false, 'cannot run OpenAI-hosted tools (web_search)']]);
   expect(() => router.resolve('auto-gpt-6.2-sol', undefined, false, false, () => 'no')).toThrow('No account on auto-gpt-6.2-sol can serve this request');
+});
+
+test('an optional hosted-tool preference falls back to the whole route instead of failing', () => {
+  const gpt: Candidate[] = [{ slug: 'whop-gpt-6.2-sol', usage: 'whop', tier: 'work' }, { slug: 'whop-cursor-gpt-6.2-sol', usage: 'cursor', tier: 'personal' }];
+  const snaps: Record<string, UsageSnapshot> = { whop: week(0.5, 3.5, { blocked: 'busy', blockedUntil: now + 60 }), cursor: unmeteredSnapshot(now) };
+  const router = new SmartRouter({ policy: DEFAULT_POLICY, routes: { 'auto-gpt-6.2-sol': gpt } }, () => snaps, () => now);
+  const prefer: Eligibility = Object.assign((c: Candidate) => c.slug.includes('cursor') ? 'cannot run OpenAI-hosted tools (web_search)' : undefined, { optional: true });
+  expect(router.resolve('auto-gpt-6.2-sol', undefined, false, false, prefer).slug).toBe('whop-cursor-gpt-6.2-sol');
+  snaps.whop = week(0.5, 3.5);
+  expect(router.resolve('auto-gpt-6.2-sol', undefined, false, false, prefer).slug).toBe('whop-gpt-6.2-sol');
+  const none: Eligibility = Object.assign(() => 'no', { optional: true });
+  expect(router.resolve('auto-gpt-6.2-sol', undefined, false, false, none).slug).toBe('whop-gpt-6.2-sol');
 });

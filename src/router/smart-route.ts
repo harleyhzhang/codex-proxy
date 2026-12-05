@@ -37,8 +37,10 @@ export type SmartPolicy = {
   idleRepickSec: number;  // a conversation keeps its account until idle this long (prompt cache is cold by then)
   personalBlockAt: number; // padding: a personal account takes no new turn at or above this fraction of any window
 };
-/** Per-request candidate filter: a reason when the candidate cannot serve this request. */
-export type Eligibility = (candidate: Candidate) => string | undefined;
+/** Per-request candidate filter: a reason when the candidate cannot serve this request.
+ * `optional`: the filter is a preference (tools merely offered, e.g. Codex's default web_search);
+ * when no preferred candidate is usable the route serves on any candidate instead of failing. */
+export type Eligibility = ((candidate: Candidate) => string | undefined) & { optional?: boolean };
 export type SmartConfig = { policy: SmartPolicy; routes: Record<string, Candidate[]> };
 
 export const DEFAULT_POLICY: SmartPolicy = {
@@ -249,6 +251,7 @@ export class SmartRouter {
       if (reason) excluded.set(c.slug, { slug: c.slug, usage: c.usage, tier: c.tier, usable: false, headroom: 0, score: 0, reason });
       return !reason;
     });
+    if (!candidates.length && eligible.optional) return { candidates: all, excluded: new Map() };
     if (!candidates.length) throw new BackendError(`No account on ${model} can serve this request. ${[...excluded.values()].map(s => `${s.slug}: ${s.reason}`).join('; ')}.`);
     return { candidates, excluded };
   }
@@ -257,7 +260,7 @@ export class SmartRouter {
 
   /** Real allowance still fits the next request, but outstanding/unverified dispatches hold it. */
   reservationBlocked(model: string, eligible?: Eligibility): boolean {
-    const { candidates } = this.eligibleCandidates(model, eligible);
+    const { candidates } = this.eligibleCandidates(model, eligible?.optional ? undefined : eligible);
     return rank(candidates, this.budgetedSnapshots(false), this.clock(), this.config.policy).scores.some(s => s.usable);
   }
 
@@ -265,13 +268,18 @@ export class SmartRouter {
    * `lenient`: usage telemetry has been unavailable past the admission wait, so the last observed
    * numbers stand in for fresh ones. Provider refusals and hard blocks still apply. */
   resolve(model: string, conversation?: string, overflow = false, lenient = false, eligible?: Eligibility): { slug: string; switched: boolean; scores: Score[] } {
-    const { candidates, excluded } = this.eligibleCandidates(model, eligible);
+    let { candidates, excluded } = this.eligibleCandidates(model, eligible);
     const now = this.clock();
     // Personal fallback always needs fresh usage: padding is meaningless on stale numbers.
-    const snaps = lenient ? assumeCurrent(this.budgetedSnapshots(), now, new Set(candidates.filter(c => c.tier === 'work').map(c => c.usage))) : this.budgetedSnapshots();
+    const snaps = lenient ? assumeCurrent(this.budgetedSnapshots(), now, new Set(this.config.routes[model]!.filter(c => c.tier === 'work').map(c => c.usage))) : this.budgetedSnapshots();
     const key = conversation ? `${model}\u0000${conversation}` : undefined;
     const held = key ? this.sticky.get(key) : undefined;
-    const best = rank(candidates, snaps, now, this.config.policy, overflow);
+    let best = rank(candidates, snaps, now, this.config.policy, overflow);
+    // A preference, not a requirement: with no preferred candidate usable, serve on the whole route.
+    if (eligible?.optional && excluded.size && !best.scores.some(s => s.usable)) {
+      candidates = this.config.routes[model]!; excluded = new Map();
+      best = rank(candidates, snaps, now, this.config.policy, overflow);
+    }
     const ranked = { pick: best.pick, scores: this.config.routes[model]!.map(c => best.scores.find(s => s.slug === c.slug) ?? excluded.get(c.slug)!) };
     let slug = ranked.pick;
     if (held && now - held.at < this.config.policy.idleRepickSec) {

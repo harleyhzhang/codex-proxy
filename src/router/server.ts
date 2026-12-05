@@ -16,7 +16,7 @@ import { log, logSafe } from '../log';
 import { responseObject, streamResponse } from '../protocol/output';
 import { pendingEnvelope, pendingRelay, pendingResponse, pendingStream, startHeartbeat } from '../protocol/pending';
 import { decodeBody, MAX_BODY_BYTES, sseEvents } from '../protocol/stream';
-import { hostedToolTypes, validateControls, requestTools, toolDescriptors } from '../protocol/prompt';
+import { forcedHostedToolType, hostedToolTypes, validateControls, requestTools, toolDescriptors } from '../protocol/prompt';
 import { assertToolDescriptions } from '../protocol/native-tools';
 import { EMPTY_OUTPUT, type OutputItem, type ResponseObject, type ResponsesBody, type StreamEvent, type ToolCall } from '../protocol/types';
 import { abortable, failureStream, transportError, transportFailureEvent } from '../transport';
@@ -195,12 +195,17 @@ export function startRouter(options: RouterOptions) {
   const smart = options.autoRouting?.router ?? (smartConfig && usagePoller ? new SmartRouter(smartConfig, () => usagePoller.snapshots()) : undefined);
   const auto = options.autoRouting ?? (smart && usagePoller ? { router: smart, authFailed: (usage: string) => usagePoller.markAuthFailure(usage), refreshUsage: () => usagePoller.refreshForAdmission() } : undefined);
   const failover = auto ? new AutoFailover(auto) : undefined;
-  /** Hosted tools (web_search, image_generation, ...) run only on native OpenAI accounts; an auto
-   * route must never hand them to a local backend that would drop or refuse them. */
+  /** Hosted tools (web_search, image_generation, ...) run only on native OpenAI accounts. Codex offers
+   * web_search (and often image_generation) on every turn, so an offered hosted tool only prefers a native
+   * account; a local backend drops it when none is usable. Only a tool_choice that forces one is a hard
+   * requirement (Dec 5: treating offered tools as required failed every auto Claude turn). */
   const eligibleFor = (raw: JsonRecord): Eligibility | undefined => {
     const hosted = hostedToolTypes(raw);
     if (!hosted.length) return undefined;
-    return candidate => isLocalModel(candidate.slug) ? `cannot run OpenAI-hosted tools (${hosted.join(', ')})` : undefined;
+    const forced = forcedHostedToolType(raw);
+    const check: Eligibility = candidate => isLocalModel(candidate.slug) ? `cannot run OpenAI-hosted tools (${forced ?? hosted.join(', ')})` : undefined;
+    if (!forced) check.optional = true;
+    return check;
   };
   const conversationFor = (raw: JsonRecord, headers: Headers) => typeof raw.prompt_cache_key === 'string' ? raw.prompt_cache_key : headers.get('session_id') ?? headers.get('conversation_id') ?? undefined;
 
@@ -212,8 +217,10 @@ export function startRouter(options: RouterOptions) {
     // Normalize using a provisional account, then queue/reserve at dispatch inside the progress
     // stream. Waiting here hid progress and prevented Stop while other chats held the allowance.
     signal.throwIfAborted();
-    const { slug, switched, scores } = smart.resolve(raw.model, conversation, false, false, eligibleFor(raw));
+    const eligible = eligibleFor(raw);
+    const { slug, switched, scores } = smart.resolve(raw.model, conversation, false, false, eligible);
     if (raw.generate !== false) logSafe('smart-route', { auto: raw.model, slug, switched, scores: scores.map(s => `${s.slug}:${s.usable ? s.score.toFixed(2) : 'x'}:${s.reason}`).join(' ') });
+    if (raw.generate !== false && eligible?.optional && isLocalModel(slug)) logSafe('smart-route-hosted-dropped', { auto: raw.model, slug, tools: hostedToolTypes(raw).join(' ') });
     const routed: JsonRecord = { ...raw, model: slug };
     if (switched && Array.isArray(raw.input)) routed.input = raw.input.filter(item => !(isRecord(item) && item.type === 'reasoning'));
     return routed;
@@ -265,6 +272,11 @@ export function startRouter(options: RouterOptions) {
       const body = await normalizeBody(await routeAuto(raw, headers, signal), headers, signal);
       if (smart?.isAuto(raw.model)) failover?.track(body, raw.model, conversationFor(raw, headers), eligibleFor(raw));
       return body;
+    }
+    catch (error) {
+      // Refusals before dispatch reach Codex only; keep a record (our own messages, never model text).
+      if (raw.generate !== false && !signal.aborted) logSafe('request-refused', { model: raw.model, error: error instanceof BackendError ? error.message : error instanceof Error ? error.name : 'unknown' });
+      throw error;
     }
     finally { logSafe('request-normalized', { ms: Math.round(performance.now() - started), local: isLocalModel(raw.model) }); }
   }

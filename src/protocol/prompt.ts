@@ -30,6 +30,12 @@ export function hostedToolTypes(value: { tools?: unknown; tool_choice?: unknown 
   return [...types];
 }
 
+/** The OpenAI-hosted tool type tool_choice forces, if any. Offered hosted tools are optional; a forced one is required. */
+export function forcedHostedToolType(value: { tool_choice?: unknown }): string | undefined {
+  const choice = value.tool_choice;
+  return isRecord(choice) && !['function', 'custom'].includes(String(choice.type)) ? String(choice.type) : undefined;
+}
+
 export type ToolDescriptor = {
   /** The name the model must use, e.g. `namespace.tool`. */
   proxyName: string;

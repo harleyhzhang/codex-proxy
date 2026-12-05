@@ -63,7 +63,6 @@ function assertCursorControls(request: ResponsesBody): void {
   if (request.text?.format !== undefined && isRecord(request.text.format) && request.text.format.type !== 'text') throw new CursorError('Unsupported Cursor text.format: the SDK cannot enforce structured output');
   if (request.tool_choice !== undefined && request.tool_choice !== 'auto' && request.tool_choice !== 'none') throw new CursorError('Unsupported Cursor tool_choice: the SDK supports auto or none only');
   if (request.max_output_tokens !== undefined) throw new CursorError('Unsupported Cursor max_output_tokens: the SDK cannot enforce an output token limit');
-  if (request.parallel_tool_calls === false && request.tool_choice !== 'none' && requestTools(request).length) throw new CursorError('Unsupported Cursor parallel_tool_calls: the SDK cannot forbid parallel calls');
 }
 
 // Provider-side failures that native Codex would retry with backoff (429/5xx/overload). Matched
@@ -136,7 +135,7 @@ export function sanitizeCursorInput(input: unknown): { input: unknown; dropped: 
 }
 
 // Native tool calls: Codex's tools are the only callable tools, so the prompt only says who runs them.
-const nativeRules = (raw: string[]) => `You are the model inside a Codex agent loop. Your tools are the Codex tools on the "${CUSTOM_TOOLS_PROVIDER}" MCP server; Codex executes every call on the user's machine and returns the result to you. Their input schemas are listed in <tool_schemas>, so call them directly through the MCP tool call without a discovery step, with arguments exactly matching each schema.${raw.length ? ` Only ${raw.join(', ')} ${raw.length === 1 ? 'takes' : 'take'} one raw string, in the field "input"; every other tool takes the fields of its own schema.` : ''} A tool name that starts with "mcp__" is still one tool on "${CUSTOM_TOOLS_PROVIDER}": call it there by its full listed name, never on a server named after its prefix. You have no other tools. Independent calls may be made in parallel. When the task is done or you need the user, reply with plain text. Never claim an action ran before its result appears.`;
+const nativeRules = (raw: string[], serial = false) => `You are the model inside a Codex agent loop. Your tools are the Codex tools on the "${CUSTOM_TOOLS_PROVIDER}" MCP server; Codex executes every call on the user's machine and returns the result to you. Their input schemas are listed in <tool_schemas>, so call them directly through the MCP tool call without a discovery step, with arguments exactly matching each schema.${raw.length ? ` Only ${raw.join(', ')} ${raw.length === 1 ? 'takes' : 'take'} one raw string, in the field "input"; every other tool takes the fields of its own schema.` : ''} A tool name that starts with "mcp__" is still one tool on "${CUSTOM_TOOLS_PROVIDER}": call it there by its full listed name, never on a server named after its prefix. You have no other tools.${serial ? ' Make one tool call at a time and wait for its result before the next.' : ' Independent calls may be made in parallel.'} When the task is done or you need the user, reply with plain text. Never claim an action ran before its result appears.`;
 
 function readCursorKey(options: CursorOptions): string {
   const info = statSync(options.authFile);
@@ -508,7 +507,7 @@ class CursorRuntime {
       const prepared = preparePrompt(request);
       const images = prepared.images.map(image => ({ data: image.source.data, mimeType: image.source.media_type }));
       if (images.length) logSafe('cursor-images-attached', { count: images.length });
-      const text = [nativeRules(rawInputTools(tools.byKey)), nativeToolList(tools.definitions), prepared.prompt,
+      const text = [nativeRules(rawInputTools(tools.byKey), request.parallel_tool_calls === false), nativeToolList(tools.definitions), prepared.prompt,
         'Use real MCP tool calls for actions. Never print serialized tool calls or CallDynamicTool markup as assistant text; printed markup does not execute a tool.',
       ].filter(Boolean).join('\n\n');
       const current = session;
