@@ -25,6 +25,12 @@ export function isLocalModel(model: unknown): boolean {
   return backendFor(model) !== undefined;
 }
 
+/** True when a local model's backend runs every one of these OpenAI-hosted tool types itself. */
+export function servesHostedTools(model: unknown, types: readonly string[]): boolean {
+  const served = backendFor(model)?.hostedTools;
+  return served !== undefined && types.length > 0 && types.every(type => served.has(type));
+}
+
 /** Refuses a slug inside a backend's reserved namespace that is not one of its models. */
 export function assertRoutable(model: unknown): void {
   if (typeof model !== 'string') throw new BackendError('Model is required');

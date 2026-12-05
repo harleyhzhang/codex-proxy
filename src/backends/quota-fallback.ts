@@ -26,6 +26,8 @@ export function withOpusQuotaFallback(primary: SubscriptionBackend, fallback: Su
       try { return await primary.run(request, signal, sink); }
       catch (error) {
         if (request.model !== model || !(error instanceof ClaudeUsageLimitError) || signal?.aborted || sink?.started) throw error;
+        // The fallback has no web search; a turn that requires one fails instead of answering without it.
+        if (request.web_search === 'forced') throw error;
         fallback.assertRequestControls?.(request);
         const notice = outputFormat(request) ? '' : `[${primary.name}: using Cursor Opus 5.5 because the direct Claude subscription reached its usage limit.]\n\n`;
         sink?.text(notice);

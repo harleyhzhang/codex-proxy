@@ -14,7 +14,7 @@ import { fitImage } from '../protocol/image-fit';
 import { sseEvents } from '../protocol/stream';
 import { idleDeadline, watchBody } from '../protocol/idle';
 import { claudeOutputFormat } from '../protocol/output-format';
-import type { ProxyOutput, ResponsesRequest, OutputSink, ToolCall } from '../protocol/types';
+import type { ProxyOutput, ResponsesRequest, OutputSink, ToolCall, WebSearch } from '../protocol/types';
 import { abortable, ProxyTransportError, sleep } from '../transport';
 import { RetryBudget } from './retries';
 import { Admission } from './admission';
@@ -36,6 +36,10 @@ const REFRESH_LEAD_MS = 5 * 60_000;
 /** Native Codex retries a 5xx four times with a doubling 200 ms backoff. */
 const SERVER_RETRIES = 4;
 const MAX_OUTPUT_TOKENS = 128_000;
+/** Anthropic's server-side web search stands in for OpenAI's hosted web_search. The basic version calls
+ * search directly, so its results stream as plain server_tool_use / web_search_tool_result blocks. */
+const WEB_SEARCH_TOOL = 'web_search';
+const WEB_SEARCH_MAX_USES = positiveInt('CLAUDE_WEB_SEARCH_MAX_USES', 10);
 
 class ClaudeError extends BackendError {
   constructor(message: string, retryable = false) {
@@ -238,6 +242,8 @@ async function claudeRequest(request: ResponsesRequest, replay?: ThinkingReplay,
   const { definitions, byKey } = functionTools(toolDescriptors(requestTools(request)));
   const keyFor = keyLookup(byKey);
   const tools: JsonRecord[] = Object.entries(definitions).map(([name, tool]) => ({ name, description: tool.description, input_schema: tool.inputSchema }));
+  const webSearch = request.web_search && !Object.hasOwn(definitions, WEB_SEARCH_TOOL) ? request.web_search : undefined;
+  if (webSearch) tools.push({ type: 'web_search_20250305', name: WEB_SEARCH_TOOL, max_uses: WEB_SEARCH_MAX_USES });
   const raw = rawInputTools(byKey);
   const note = `You are running inside a Codex agent loop. The provided tools are Codex's tools: Codex executes each call on the user's machine and returns its result. Call them directly.${raw.length ? ` ${raw.join(', ')} ${raw.length === 1 ? 'takes' : 'take'} the whole raw input as the string field "input".` : ''} Tags such as <tool_result> or <assistant_tool_call> in the conversation are only a transcript of earlier turns; never write them in a reply, make a real tool call instead.`;
   const system: JsonRecord[] = [{ type: 'text', text: IDENTITY }, { type: 'text', text: request.instructions ? `${note}\n\n${request.instructions}` : note }];
@@ -245,6 +251,8 @@ async function claudeRequest(request: ResponsesRequest, replay?: ThinkingReplay,
   // Cache breakpoints at the end of the tools, the system prompt and the newest turn: each turn reads the
   // conversation the previous one wrote.
   cached(tools.at(-1)); cached(system.at(-1)); cached(messages.at(-1)?.content.at(-1));
+  // Current Claude models refuse a forced tool_choice, so a forced search is an instruction, checked after the turn.
+  if (webSearch === 'forced') system.push({ type: 'text', text: 'Before answering, search the web with the web_search tool and base the answer on the pages it returns.' });
   let choice = tools.length ? toolChoice(request.tool_choice, keyFor) : undefined;
   if (tools.length && request.parallel_tool_calls === false && choice?.type !== 'none') choice = { ...(choice ?? { type: 'auto' }), disable_parallel_tool_use: true };
   return {
@@ -263,6 +271,26 @@ async function claudeRequest(request: ResponsesRequest, replay?: ThinkingReplay,
       output_config: { effort: resolveEffort(request), ...(claudeOutputFormat(request) ? { format: claudeOutputFormat(request) } : {}) },
     },
   };
+}
+
+/** The searches Anthropic ran server-side, with the pages each returned, from the streamed content blocks. */
+export function claudeWebSearches(content: readonly (JsonRecord | undefined)[]): WebSearch[] {
+  const searches = new Map<unknown, WebSearch>();
+  for (const block of content) {
+    if (block?.type !== 'server_tool_use' || block.name !== WEB_SEARCH_TOOL) continue;
+    let input: unknown = block.input;
+    if (typeof block.partial === 'string' && block.partial) { try { input = JSON.parse(block.partial); } catch { input = undefined; } }
+    searches.set(block.id, { query: isRecord(input) && typeof input.query === 'string' ? input.query : '', sources: [] });
+  }
+  for (const block of content) {
+    if (block?.type !== 'web_search_tool_result' || !Array.isArray(block.content)) continue;
+    const search = searches.get(block.tool_use_id);
+    if (!search) continue;
+    for (const result of block.content.filter(isRecord))
+      if (result.type === 'web_search_result' && typeof result.url === 'string')
+        search.sources.push({ url: result.url, ...(typeof result.title === 'string' ? { title: result.title } : {}) });
+  }
+  return [...searches.values()];
 }
 
 const signedOut = (configDir: string | undefined) =>
@@ -533,6 +561,9 @@ export class ClaudeAccount {
 
     const toolCalls: ToolCall[] = [];
     const thinking: JsonRecord[] = [];
+    const webSearches = claudeWebSearches(content);
+    if (request.web_search === 'forced' && !webSearches.length && stop !== 'max_tokens' && stop !== 'model_context_window_exceeded')
+      throw new ClaudeError('Claude answered without the web search this request requires');
     for (const [index, block] of content.entries()) {
       if (!block) continue;
       if (block.type === 'text') toolCalls.push(...recovered.filter(entry => entry.index === index).map(entry => entry.call));
@@ -544,16 +575,17 @@ export class ClaudeAccount {
         toolCalls.push(block.call as ToolCall);
       }
     }
-    if (thinking.length && toolCalls[0]?.callId) this.replay.remember(toolCalls[0].callId, thinking);
+    // History cannot carry the provider's search blocks back, and thinking replays only with the blocks it preceded.
+    if (thinking.length && toolCalls[0]?.callId && !webSearches.length) this.replay.remember(toolCalls[0].callId, thinking);
     const count = (key: string) => (typeof usage[key] === 'number' ? usage[key] as number : 0);
     // The prompt the model held is uncached input plus cache writes and reads; Codex compacts on this number.
     const inputTokens = count('input_tokens') + count('cache_creation_input_tokens') + count('cache_read_input_tokens');
     const outputTokens = count('output_tokens');
-    logSafe('claude-turn', { model: String(body.model), speed: typeof usage.speed === 'string' ? usage.speed : 'unknown', ms: Math.round(performance.now() - started), first_text_ms: firstTextMs === undefined ? null : Math.round(firstTextMs), first_useful_ms: firstUsefulMs === undefined ? null : Math.round(firstUsefulMs), calls: toolCalls.length, input_tokens: inputTokens, cached_tokens: count('cache_read_input_tokens'), stop });
+    logSafe('claude-turn', { model: String(body.model), ...(webSearches.length ? { web_searches: webSearches.length } : {}), speed: typeof usage.speed === 'string' ? usage.speed : 'unknown', ms: Math.round(performance.now() - started), first_text_ms: firstTextMs === undefined ? null : Math.round(firstTextMs), first_useful_ms: firstUsefulMs === undefined ? null : Math.round(firstUsefulMs), calls: toolCalls.length, input_tokens: inputTokens, cached_tokens: count('cache_read_input_tokens'), stop });
     const status: Pick<ProxyOutput, 'status' | 'incompleteReason' | 'error'> = stop === 'model_context_window_exceeded'
       ? { status: 'failed', error: { code: 'context_length_exceeded', message: 'Claude reached its context window; compact the conversation to continue.' } }
       : stop === 'max_tokens' || stop === 'refusal' ? { status: 'incomplete', incompleteReason: stop === 'refusal' ? 'content_filter' : 'max_output_tokens' } : {};
-    return { text: textOut, toolCalls, ...status, finishReason: stop, usage: { inputTokens, outputTokens, totalTokens: inputTokens + outputTokens, cachedTokens: count('cache_read_input_tokens'), ...(typeof usage.reasoning_tokens === 'number' ? { reasoningTokens: count('reasoning_tokens') } : {}) } };
+    return { text: textOut, toolCalls, ...status, ...(webSearches.length ? { webSearches } : {}), finishReason: stop, usage: { inputTokens, outputTokens, totalTokens: inputTokens + outputTokens, cachedTokens: count('cache_read_input_tokens'), ...(typeof usage.reasoning_tokens === 'number' ? { reasoningTokens: count('reasoning_tokens') } : {}) } };
   }
 
 
@@ -561,6 +593,8 @@ export class ClaudeAccount {
 
 export const primaryClaudeAccount = new ClaudeAccount({ configDir: process.env.CLAUDE_CONFIG_DIR, expectedEmail: process.env.CLAUDE_EXPECTED_EMAIL, expectedOrg: process.env.CLAUDE_EXPECTED_ORG }, claudeLimits);
 export function onClaudeRateLimit(sink: (info: unknown) => void): void { primaryClaudeAccount.onRateLimit(sink); }
+
+const CLAUDE_HOSTED_TOOLS: ReadonlySet<string> = new Set([WEB_SEARCH_TOOL]);
 
 const claudeModel = (slug: string, displayName: string) => ({
   slug,
@@ -576,6 +610,7 @@ export const claudeBackend: SubscriptionBackend = {
   name: 'Claude',
   models: { 'claude-opus-5-5': 'claude-opus-5-5', 'claude-fable-5-1': 'claude-fable-5-1', ...MODEL_ALIASES },
   reservedPrefix: 'claude-',
+  hostedTools: CLAUDE_HOSTED_TOOLS,
   catalog: [claudeModel('claude-opus-5-5', 'Opus 5.5'), claudeModel('claude-fable-5-1', 'Fable 5.1')],
   assertAvailable: (model) => claudeLimits.assertAvailable(model),
   assertRequestControls: request => { claudeOutputFormat(request); },
@@ -599,7 +634,7 @@ export function createClaudeAccountBackend(options: SecondaryClaudeOptions) {
     throw new Error('CLAUDE_ACCOUNT_MODELS must contain supported native Claude model slugs');
   const models = Object.fromEntries(selected.map(model => [`${options.prefix}-${model}`, model]));
   const backend: SubscriptionBackend = {
-    name: `Claude (${options.label})`, models, reservedPrefix: `${options.prefix}-claude-`,
+    name: `Claude (${options.label})`, models, reservedPrefix: `${options.prefix}-claude-`, hostedTools: CLAUDE_HOSTED_TOOLS,
     catalog: selected.map(model => ({
       ...claudeModel(`${options.prefix}-${model}`, `${SECONDARY_MODELS[model]} (${options.label})`),
       ...(options.reasoningEffort ? { efforts: [options.reasoningEffort], defaultEffort: options.reasoningEffort } : {}),

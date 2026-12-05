@@ -10,7 +10,7 @@ import { loadSmartConfig, SmartRouter, type Eligibility } from './smart-route';
 import { loadUsageSources, UsagePoller } from './usage-poller';
 import { AutoFailover, type AutoRouting } from './auto-failover';
 import { BackendError, terminalEvent } from '../backends/contract';
-import { assertRoutable, backendFor, isLocalModel, claudeAccounts } from '../backends/registry';
+import { assertRoutable, backendFor, isLocalModel, claudeAccounts, servesHostedTools } from '../backends/registry';
 import { isRecord, randomId, sha256, type JsonRecord } from '../json';
 import { log, logSafe } from '../log';
 import { responseObject, streamResponse } from '../protocol/output';
@@ -195,7 +195,8 @@ export function startRouter(options: RouterOptions) {
   const smart = options.autoRouting?.router ?? (smartConfig && usagePoller ? new SmartRouter(smartConfig, () => usagePoller.snapshots()) : undefined);
   const auto = options.autoRouting ?? (smart && usagePoller ? { router: smart, authFailed: (usage: string) => usagePoller.markAuthFailure(usage), refreshUsage: () => usagePoller.refreshForAdmission() } : undefined);
   const failover = auto ? new AutoFailover(auto) : undefined;
-  /** Hosted tools (web_search, image_generation, ...) run only on native OpenAI accounts. Codex offers
+  /** Hosted tools (web_search, image_generation, ...) run on native OpenAI accounts; Claude also runs
+   * web_search, with Anthropic's own search. Codex offers
    * web_search (and often image_generation) on every turn, so an offered hosted tool only prefers a native
    * account; a local backend drops it when none is usable. Only a tool_choice that forces one is a hard
    * requirement (Dec 5: treating offered tools as required failed every auto Claude turn). */
@@ -203,7 +204,10 @@ export function startRouter(options: RouterOptions) {
     const hosted = hostedToolTypes(raw);
     if (!hosted.length) return undefined;
     const forced = forcedHostedToolType(raw);
-    const check: Eligibility = candidate => isLocalModel(candidate.slug) ? `cannot run OpenAI-hosted tools (${forced ?? hosted.join(', ')})` : undefined;
+    // A forced tool is a requirement any backend that runs it can meet (Claude runs web_search with
+    // Anthropic's own search). Offered tools keep preferring native accounts, so routing is unchanged.
+    const needed = forced?.split(', ');
+    const check: Eligibility = candidate => isLocalModel(candidate.slug) && !(needed && servesHostedTools(candidate.slug, needed)) ? `cannot run OpenAI-hosted tools (${forced ?? hosted.join(', ')})` : undefined;
     if (!forced) check.optional = true;
     return check;
   };
@@ -221,7 +225,7 @@ export function startRouter(options: RouterOptions) {
     const { slug, switched, scores } = smart.resolve(raw.model, conversation, false, false, eligible);
     if (raw.generate !== false) logSafe('smart-route', { auto: raw.model, slug, switched, scores: scores.map(s => `${s.slug}:${s.usable ? s.score.toFixed(2) : 'x'}:${s.reason}`).join(' ') });
     // Only worth a line when a native account was on the route but unusable (all-local routes always drop them).
-    if (raw.generate !== false && eligible?.optional && isLocalModel(slug) && scores.some(s => !isLocalModel(s.slug))) logSafe('smart-route-hosted-dropped', { auto: raw.model, slug, tools: hostedToolTypes(raw).join(' ') });
+    if (raw.generate !== false && eligible?.optional && isLocalModel(slug) && !servesHostedTools(slug, hostedToolTypes(raw)) && scores.some(s => !isLocalModel(s.slug))) logSafe('smart-route-hosted-dropped', { auto: raw.model, slug, tools: hostedToolTypes(raw).join(' ') });
     const routed: JsonRecord = { ...raw, model: slug };
     if (switched && Array.isArray(raw.input)) routed.input = raw.input.filter(item => !(isRecord(item) && item.type === 'reasoning'));
     return routed;
@@ -252,7 +256,9 @@ export function startRouter(options: RouterOptions) {
     const withList = typeof body.input === 'string' ? { ...body, input: [{ role: 'user', content: body.input }] } : body;
     let expanded = normalizeToolSearchIds(normalizeAgentPayloads(history.expand(withList)));
     if (body.generate !== false && backend) {
-      validateControls(expanded);
+      // A forced hosted tool the backend runs itself (Claude's web search) is not a client tool_choice.
+      const forced = forcedHostedToolType(expanded);
+      validateControls(forced && servesHostedTools(body.model, forced.split(', ')) ? { ...expanded, tool_choice: undefined } : expanded);
       assertToolDescriptions(toolDescriptors(requestTools(expanded)));
       backend.assertRequestControls?.(expanded);
     }

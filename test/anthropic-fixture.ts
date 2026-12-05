@@ -16,14 +16,14 @@ export function anthropicStream(blocks: JsonRecord[], stop = 'end_turn', usage: 
       const text = String(block.text);
       events.push({ type: 'content_block_start', index, content_block: { type: 'text', text: '' } });
       for (const piece of [text.slice(0, 3), text.slice(3)]) if (piece) events.push({ type: 'content_block_delta', index, delta: { type: 'text_delta', text: piece } });
-    } else if (block.type === 'tool_use') {
-      events.push({ type: 'content_block_start', index, content_block: { type: 'tool_use', id: block.id, name: block.name, input: {} } });
+    } else if (block.type === 'tool_use' || block.type === 'server_tool_use') {
+      events.push({ type: 'content_block_start', index, content_block: { type: block.type, id: block.id, name: block.name, input: {} } });
       events.push({ type: 'content_block_delta', index, delta: { type: 'input_json_delta', partial_json: JSON.stringify(block.input) } });
     } else if (block.type === 'thinking') {
       events.push({ type: 'content_block_start', index, content_block: { type: 'thinking', thinking: '' } });
       events.push({ type: 'content_block_delta', index, delta: { type: 'thinking_delta', thinking: block.thinking } });
       events.push({ type: 'content_block_delta', index, delta: { type: 'signature_delta', signature: block.signature } });
-    }
+    } else events.push({ type: 'content_block_start', index, content_block: block });
     events.push({ type: 'content_block_stop', index });
   }
   events.push({ type: 'message_delta', delta: { stop_reason: stop }, usage: { output_tokens: usage.output_tokens } }, { type: 'message_stop' });

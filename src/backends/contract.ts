@@ -2,7 +2,7 @@
 // handoff restoration and error delivery; a backend only turns a validated request into output.
 import { randomId } from '../json';
 import { logSafe } from '../log';
-import { CLIENT_TOOL_TYPES } from '../protocol/prompt';
+import { CLIENT_TOOL_TYPES, forcedHostedToolType } from '../protocol/prompt';
 import type { ProxyOutput, ResponsesBody, ResponsesRequest, OutputSink } from '../protocol/types';
 
 /** One entry in the model picker. */
@@ -26,6 +26,8 @@ export interface SubscriptionBackend {
   readonly reservedPrefix: string;
   /** Models listed in Codex's model picker. */
   readonly catalog: readonly CatalogModel[];
+  /** OpenAI-hosted tool types this backend runs with its provider's own equivalent (e.g. web_search). */
+  readonly hostedTools?: ReadonlySet<string>;
   /** Pre-generation gate, e.g. a known exhausted quota. Throws a BackendError to refuse. */
   assertAvailable?(model: string): void;
   /** Reject unsupported explicit controls before history restoration can spend a generation. */
@@ -148,14 +150,21 @@ export function adaptRequest(body: ResponsesBody, backend: SubscriptionBackend):
   if (!model) throw new BackendError(`Unsupported ${backend.name} model`);
 
   const allTools = body.tools ?? [];
-  const hosted = allTools.filter((tool) => !CLIENT_TOOL_TYPES.has(tool.type));
+  const served = (type: string) => backend.hostedTools?.has(type) === true;
+  const hosted = allTools.filter((tool) => !CLIENT_TOOL_TYPES.has(tool.type) && !served(tool.type));
   const tools = allTools.filter((tool) => CLIENT_TOOL_TYPES.has(tool.type));
+  // Only web_search has a provider equivalent today; a forced one is met by the provider's search.
+  const forced = forcedHostedToolType(body);
+  const webSearch = served('web_search') && (forced === 'web_search' || allTools.some(tool => tool.type === 'web_search'))
+    ? forced === 'web_search' ? 'forced' as const : 'offered' as const
+    : undefined;
+  const choice = webSearch === 'forced' ? {} : body.tool_choice === undefined ? {} : { tool_choice: body.tool_choice };
   const instructions = hosted.length
     ? `${body.instructions ?? ''}\nOpenAI server-hosted tools (${hosted.map((tool) => tool.type).join(', ')}) are unavailable for this ${backend.name} turn. Use the supplied Codex browser/computer tools when appropriate. If a requested feature requires one of those hosted tools, explain that limitation accurately.`
     : body.instructions;
 
-  const { type: _type, previous_response_id: _previous, service_tier: _tier, ...rest } = body;
-  return { ...rest, model, tools, instructions };
+  const { type: _type, previous_response_id: _previous, service_tier: _tier, tool_choice: _choice, ...rest } = body;
+  return { ...rest, ...choice, model, tools, instructions, ...(webSearch ? { web_search: webSearch } : {}) };
 }
 
 /** A rough token count for text the model can see: four UTF-8 bytes per token. */

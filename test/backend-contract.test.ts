@@ -88,10 +88,13 @@ describe.each(LOCAL.map(({backend,model})=>[model,backend] as const))('%s',(mode
     expect(runs).toBe(0);expect(response.usage?.total_tokens).toBe(0);expect(response.output).toEqual([]);
   });
   test('request adapter keeps client tools and drops hosted tools, service tier and response ids',()=>{
-    const adapted=adaptRequest({model,type:'response.create',previous_response_id:'r',service_tier:'priority',instructions:'KEEP',tools:[{type:'web_search'},{type:'function',name:'read'},{type:'namespace',name:'functions',tools:[]}]},backend);
+    const adapted=adaptRequest({model,type:'response.create',previous_response_id:'r',service_tier:'priority',instructions:'KEEP',tools:[{type:'web_search'},{type:'image_generation'},{type:'function',name:'read'},{type:'namespace',name:'functions',tools:[]}]},backend);
     expect(adapted.model).toBe(backend.models[model]);expect((adapted.tools ?? []).map((t:any)=>t.type)).toEqual(['function','namespace']);
     expect(adapted.service_tier).toBeUndefined();expect(adapted.previous_response_id).toBeUndefined();expect(adapted.type).toBeUndefined();
     expect(adapted.instructions).toContain('KEEP');expect(adapted.instructions).toContain(`this ${backend.name} turn`);
+    // A backend that runs web search itself receives it as a flag; the rest are told it is unavailable.
+    expect(adapted.web_search).toBe(backend.hostedTools?.has('web_search') ? 'offered' : undefined);
+    expect(adapted.instructions?.includes('web_search, image_generation')).toBe(!backend.hostedTools?.has('web_search'));
   });
   test('unknown slug in its namespace is refused and never forwarded to GPT',async()=>{
     const unknown=backend.reservedPrefix+'does-not-exist';

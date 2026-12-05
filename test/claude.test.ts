@@ -2,9 +2,9 @@
 // the login refresh and identity pin it owns, streaming, and every refusal Codex can receive.
 import { afterAll, beforeEach, expect, spyOn, test } from 'bun:test';
 import { readFileSync, writeFileSync } from 'node:fs';
-import { ClaudeAccount, claudeBackend, claudeMessages, resolveModel } from '../src/backends/claude';
+import { ClaudeAccount, claudeBackend, claudeMessages, claudeWebSearches, resolveModel } from '../src/backends/claude';
 import { ClaudeUsageLimitError } from '../src/backends/claude-limits';
-import { type BackendError, estimateVisibleTokens, UsageLookupError } from '../src/backends/contract';
+import { adaptRequest, type BackendError, estimateVisibleTokens, UsageLookupError } from '../src/backends/contract';
 import type { JsonRecord } from '../src/json';
 import type { ResponsesRequest } from '../src/protocol/types';
 import { compactRequest } from '../src/router/capsule';
@@ -453,4 +453,30 @@ test('a tool call Claude writes as a transcript tag runs as a real call; prose, 
     expect(result.text).toBe(text);
     expect(result.toolCalls).toEqual([]);
   }
+});
+
+test('an OpenAI web_search runs as Anthropic web search and returns web_search_call items with sources', async () => {
+  const request = adaptRequest({ model: 'claude-opus-5-5', input: 'dates?', tools: [{ type: 'web_search' }], tool_choice: { type: 'web_search' } }, claudeBackend);
+  expect(request.web_search).toBe('forced');
+  expect(request.tool_choice).toBeUndefined();
+  expect(claudeWebSearches([
+    { type: 'server_tool_use', id: 's1', name: 'web_search', partial: '{"query":"act dates"}' },
+    { type: 'web_search_tool_result', tool_use_id: 's1', content: [{ type: 'web_search_result', url: 'https://www.act.org/dates', title: 'Dates' }, { type: 'web_search_result', url: 'https://example.org' }] },
+    { type: 'text', text: 'ok' },
+  ])).toEqual([{ query: 'act dates', sources: [{ url: 'https://www.act.org/dates', title: 'Dates' }, { url: 'https://example.org' }] }]);
+
+  const { account: claude } = account();
+  anthropic.state.replies.push(() => anthropicStream([
+    { type: 'server_tool_use', id: 's1', name: 'web_search', input: { query: 'act dates' } },
+    { type: 'web_search_tool_result', tool_use_id: 's1', content: [{ type: 'web_search_result', url: 'https://www.act.org/dates', title: 'Dates' }] },
+    { type: 'text', text: 'Feb 27' },
+  ]));
+  const output = await claude.run(hello({ tools: [], web_search: 'forced' }));
+  expect(output.webSearches).toEqual([{ query: 'act dates', sources: [{ url: 'https://www.act.org/dates', title: 'Dates' }] }]);
+  expect((sent().tools as JsonRecord[]).at(-1)).toMatchObject({ type: 'web_search_20250305', name: 'web_search' });
+  expect(sent().tool_choice).toBeUndefined();
+
+  // A forced search the model skipped fails the turn instead of answering from memory.
+  anthropic.state.replies.push(() => anthropicStream([{ type: 'text', text: 'from memory' }]));
+  await expect(claude.run(hello({ tools: [], web_search: 'forced' }))).rejects.toThrow('without the web search');
 });

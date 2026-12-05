@@ -53,6 +53,8 @@ export type ResponsesRequest = {
   max_output_tokens?: number;
   reasoning?: { effort?: string };
   text?: { format?: unknown; [key: string]: unknown };
+  /** OpenAI's hosted web_search, for a backend that runs its own: offered, or forced by tool_choice. */
+  web_search?: 'offered' | 'forced';
 };
 
 /** A body as Codex sends it. Fields the router does not understand are forwarded untouched. */
@@ -65,6 +67,9 @@ export type ResponsesBody = Partial<ResponsesRequest> & {
 
 export type ToolCall = { name: string; arguments: string; callId?: string };
 
+/** A web search the backend's provider ran during the turn, reported as a `web_search_call` item. */
+export type WebSearch = { query: string; sources: { url: string; title?: string }[] };
+
 type Usage = { inputTokens: number; outputTokens: number; totalTokens: number; cachedTokens?: number; reasoningTokens?: number };
 
 /** What a subscription backend returns for one turn. */
@@ -74,6 +79,7 @@ export type ProxyOutput = {
   error?: { code: string; message: string };
   incompleteReason?: string;
   finishReason?: string;
+  webSearches?: WebSearch[];
 };
 
 /**

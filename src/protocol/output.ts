@@ -46,7 +46,12 @@ function computerItem(call: ToolCall): OutputItem {
 }
 
 function outputItems(request: RequestShape, output: ProxyOutput): OutputItem[] {
-  const items: OutputItem[] = [];
+  const items: OutputItem[] = (output.webSearches ?? []).map(search => ({
+    id: randomId('ws'),
+    type: 'web_search_call',
+    status: 'completed',
+    action: { type: 'search', query: search.query, sources: search.sources.map(source => ({ type: 'url', ...source })) },
+  }));
   for (const part of assistantText(output.text)) {
     items.push({
       id: randomId('msg'),
