@@ -457,7 +457,8 @@ class CursorRuntime {
       const callId = request.input[index]?.call_id;
       if (callId) session = this.heldRuns.get(callId);
     }
-    if (!session) { logSafe('cursor-continuation-miss', { reason: 'no-held-call' }); return undefined; }
+    // A fresh turn (no tool results) is not a miss; only results whose run is gone are worth logging.
+    if (!session) { if (request.input.some(item => TOOL_RESULTS.has(item.type ?? ''))) logSafe('cursor-continuation-miss', { reason: 'no-held-call' }); return undefined; }
     // A rotated or unreadable credential never continues a run started under another login.
     let key: string | undefined;
     try { key = readCursorKey(this.options); } catch (error) { void this.endRun(session, 'The Cursor credential changed'); throw error; }

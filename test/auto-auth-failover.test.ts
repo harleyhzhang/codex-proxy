@@ -702,11 +702,13 @@ test('hosted tools on an auto route prefer a native OpenAI account; only a force
   const snapshots = { native: { updatedAt: at, windows: [{ name: 'weekly', used: 0.8, resetsAt: null, minutes: 10080 }] }, local: { updatedAt: at, windows: [{ name: 'weekly', used: 0, resetsAt: null, minutes: 10080 }] } };
   const router = new SmartRouter({ policy: DEFAULT_POLICY, routes: { [model]: [{ slug: 'gpt-6.1-sol', usage: 'native', tier: 'work' }, { slug: local, usage: 'local', tier: 'work' }] } }, () => snapshots);
   const seen: ResponsesBody[] = [];
+  let quota = false;
   provider.state.reply = () => say('LOCAL');
   const app = await fixtureRouter({
     autoRouting: { router, authFailed: () => {} },
     upstreamFetch: async (_url, init) => {
       const body = JSON.parse(String(init.body)) as ResponsesBody; seen.push(body);
+      if (quota) { quota = false; return Response.json({ error: { type: 'usage_limit_reached' } }, { status: 429 }); }
       return streamResponse(responseObject(body, { ...EMPTY_OUTPUT, text: 'NATIVE' }));
     },
   });
@@ -720,11 +722,28 @@ test('hosted tools on an auto route prefer a native OpenAI account; only a force
     snapshots.native.windows[0]!.used = 1;
     expect(await (await post(app, { model, input: 'search', tools: [{ type: 'web_search' }] })).text()).toContain('LOCAL');
     expect(provider.messages().length).toBe(2);
+    // "required" with only hosted tools cannot be met locally either.
+    const required = await post(app, { model, input: 'search', tools: [{ type: 'web_search' }], tool_choice: 'required' });
+    expect(required.ok).toBe(false);
+    expect(await required.text()).toContain('cannot run OpenAI-hosted tools (web_search)');
+    expect(provider.messages().length).toBe(2);
     // A forced hosted tool is a requirement and is refused rather than silently dropped.
     const refused = await post(app, { model, input: 'draw', tools: [{ type: 'image_generation' }], tool_choice: { type: 'image_generation' } });
     expect(refused.ok).toBe(false);
     expect(await refused.text()).toContain('cannot run OpenAI-hosted tools (image_generation)');
     expect(provider.messages().length).toBe(2);
+    // A native quota refusal must not send the local slug upstream: the turn fails retryably (server_error)
+    // and Codex's retry, routed afresh, lands on the local account.
+    snapshots.native.windows[0]!.used = 0.8;
+    quota = true;
+    const before = seen.length;
+    const switched = await (await post(app, { model, input: 'search again', tools: [{ type: 'web_search' }] })).text();
+    expect(switched).toContain('server_error');
+    expect(switched).not.toContain('NATIVE');
+    expect(seen.slice(before).map(body => body.model)).toEqual(['gpt-6.1-sol']);
+    expect(await (await post(app, { model, input: 'search again', tools: [{ type: 'web_search' }] })).text()).toContain('LOCAL');
+    expect(seen.length).toBe(before + 1);
+    expect(provider.messages().length).toBe(3);
   } finally {
     await app.close();
     (BACKENDS as SubscriptionBackend[]).splice(BACKENDS.indexOf(row.backend), 1);

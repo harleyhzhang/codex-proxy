@@ -220,7 +220,8 @@ export function startRouter(options: RouterOptions) {
     const eligible = eligibleFor(raw);
     const { slug, switched, scores } = smart.resolve(raw.model, conversation, false, false, eligible);
     if (raw.generate !== false) logSafe('smart-route', { auto: raw.model, slug, switched, scores: scores.map(s => `${s.slug}:${s.usable ? s.score.toFixed(2) : 'x'}:${s.reason}`).join(' ') });
-    if (raw.generate !== false && eligible?.optional && isLocalModel(slug)) logSafe('smart-route-hosted-dropped', { auto: raw.model, slug, tools: hostedToolTypes(raw).join(' ') });
+    // Only worth a line when a native account was on the route but unusable (all-local routes always drop them).
+    if (raw.generate !== false && eligible?.optional && isLocalModel(slug) && scores.some(s => !isLocalModel(s.slug))) logSafe('smart-route-hosted-dropped', { auto: raw.model, slug, tools: hostedToolTypes(raw).join(' ') });
     const routed: JsonRecord = { ...raw, model: slug };
     if (switched && Array.isArray(raw.input)) routed.input = raw.input.filter(item => !(isRecord(item) && item.type === 'reasoning'));
     return routed;

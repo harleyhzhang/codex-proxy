@@ -11,7 +11,7 @@ import { BackendError } from '../src/backends/contract';
 import { claudeOutputFormat, checkOutputFormat, outputFormat } from '../src/protocol/output-format';
 import { functionTools } from '../src/protocol/native-tools';
 import { toolSchemaIssue } from '../src/protocol/tool-schema';
-import { hostedToolTypes } from '../src/protocol/prompt';
+import { forcedHostedToolType, hostedToolTypes } from '../src/protocol/prompt';
 import { responseObject, streamResponse } from '../src/protocol/output';
 import { EMPTY_OUTPUT, type ResponsesRequest, type ResponsesBody, type ProxyOutput } from '../src/protocol/types';
 import { observeResponse } from '../src/router/response-history';
@@ -256,4 +256,16 @@ test('hosted tool needs come from tools and tool_choice', () => {
   expect(hostedToolTypes({ tools: [{ type: 'image_generation' }], tool_choice: { type: 'image_generation' } })).toEqual(['image_generation']);
   expect(hostedToolTypes({ tools: [{ type: 'function', name: 'f' }], tool_choice: { type: 'function', name: 'f' } })).toEqual([]);
   expect(hostedToolTypes({ tool_choice: 'auto' })).toEqual([]);
+});
+
+test('only a hosted tool the request cannot do without is forced', () => {
+  expect(forcedHostedToolType({ tools: [{ type: 'web_search' }, { type: 'function', name: 'f' }] })).toBeUndefined();
+  expect(forcedHostedToolType({ tools: [{ type: 'web_search' }], tool_choice: 'auto' })).toBeUndefined();
+  expect(forcedHostedToolType({ tools: [{ type: 'web_search' }], tool_choice: { type: 'web_search' } })).toBe('web_search');
+  expect(forcedHostedToolType({ tools: [{ type: 'function', name: 'f' }], tool_choice: { type: 'function', name: 'f' } })).toBeUndefined();
+  // "required" with a client tool available can be met locally; with only hosted tools it cannot.
+  expect(forcedHostedToolType({ tools: [{ type: 'web_search' }, { type: 'function', name: 'f' }], tool_choice: 'required' })).toBeUndefined();
+  expect(forcedHostedToolType({ tools: [{ type: 'web_search' }, { type: 'image_generation' }], tool_choice: 'required' })).toBe('web_search, image_generation');
+  expect(forcedHostedToolType({ tools: [], tool_choice: 'required' })).toBeUndefined();
+  expect(forcedHostedToolType({ tool_choice: 'none' })).toBeUndefined();
 });

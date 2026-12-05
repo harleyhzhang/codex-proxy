@@ -1,6 +1,7 @@
 // Bounded account retries before output: auto routes may change accounts, explicit slugs never do.
 import { AccountAuthenticationError, accountAuthRequired, BackendError } from '../backends/contract';
 import { ClaudeUsageLimitError } from '../backends/claude-limits';
+import { isLocalModel } from '../backends/registry';
 import { logSafe } from '../log';
 import { abortable } from '../transport';
 import type { ResponsesBody } from '../protocol/types';
@@ -140,12 +141,18 @@ export class AutoFailover {
     for (;;) {
       signal?.throwIfAborted();
       const { slug, finish } = await this.admit(context, signal);
-      if (body.model !== slug) {
+      // The request was normalized and its dispatch path chosen for one kind of account (OpenAI upstream
+      // or a local backend). Crossing kinds here would send a local slug upstream (or the reverse), so
+      // hand it back to Codex as a retryable failure; its retry is normalized for the new account.
+      const routed = this.routing.router.config.routes[context.auto]!.some(c => c.slug === body.model);
+      const crossing = routed && body.model !== slug && isLocalModel(body.model) !== isLocalModel(slug);
+      if (body.model !== slug && !crossing) {
         body.model = slug;
         if (Array.isArray(body.input)) body.input = body.input.filter(item => item.type !== 'reasoning');
       }
       let streaming = false;
       try {
+        if (crossing) throw redispatch(String(body.model), slug, context.auto);
         const result = await attempt();
         if (result instanceof Response && result.status === 401) {
           await result.body?.cancel();
@@ -174,7 +181,7 @@ export class AutoFailover {
       } catch (error) {
         const authFailure = isAccountAuthFailure(error);
         const quotaFailure = error instanceof ClaudeUsageLimitError || error instanceof UpstreamStatusError && quotaFields(error.fields);
-        if ((!authFailure && !quotaFailure) || signal?.aborted) throw error;
+        if ((!authFailure && !quotaFailure) || signal?.aborted || error instanceof RedispatchError) throw error;
         const failed = this.routing.router.config.routes[context.auto]!.find(c => c.slug === body.model);
         if (!failed) throw error;
         context.attempted.add(failed.slug);
@@ -189,6 +196,7 @@ export class AutoFailover {
           throw error;
         }
         if (context.attempted.has(slug)) throw error;
+        if (isLocalModel(failed.slug) !== isLocalModel(slug)) throw redispatch(failed.slug, slug, context.auto);
         logSafe(authFailure ? 'smart-auth-failover' : 'smart-quota-failover', { auto: context.auto, from: failed.slug, to: slug });
         body.model = slug;
         // Account-bound reasoning must not cross logins; user messages, tools and tool results survive.
@@ -196,4 +204,12 @@ export class AutoFailover {
       } finally { if (!streaming) finish(); }
     }
   }
+}
+
+/** A retryable 503: Codex resends the turn, and the router routes it afresh (the refused account is
+ * already quarantined, so the retry lands on the other kind of account with a matching dispatch path). */
+export class RedispatchError extends UpstreamStatusError {}
+function redispatch(from: string, to: string, auto: string): RedispatchError {
+  logSafe('smart-redispatch', { auto, from, to });
+  return new RedispatchError('Switching accounts; Codex will retry this turn', 503, {});
 }
