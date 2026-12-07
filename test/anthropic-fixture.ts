@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { JsonRecord } from '../src/json';
 
-export type Seen = { path: string; headers: Record<string, string>; body: JsonRecord };
+type Seen = { path: string; headers: Record<string, string>; body: JsonRecord };
 type Handler = (body: JsonRecord) => Response | Promise<Response>;
 
 /** A Messages SSE stream holding these content blocks, streamed the way Anthropic streams them. */

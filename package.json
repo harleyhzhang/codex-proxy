@@ -17,13 +17,16 @@
     "catalog": "bun src/catalog.ts",
     "account-cache": "bun scripts/account-cache.ts",
     "update": "bun scripts/update.ts",
-    "test": "bun test",
+    "test": "bun test --parallel=6",
     "typecheck": "tsc --noEmit",
-    "check": "bun run typecheck && bun test"
+    "check": "tsc --noEmit && knip && bun test --parallel=6",
+    "knip": "knip",
+    "prepare": "git config core.hooksPath scripts/git-hooks"
   },
   "devDependencies": {
-    "@types/bun": "^1.2.0",
-    "typescript": "^5.9.2"
+    "@types/bun": "^1.4.5",
+    "knip": "^6.53.0",
+    "typescript": "^7.0.2"
   },
   "dependencies": {
     "@cursor/sdk": "1.2.0"

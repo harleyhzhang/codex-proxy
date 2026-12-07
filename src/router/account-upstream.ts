@@ -54,8 +54,8 @@ export function accountModel(model: unknown, prefix: string, models?: readonly s
 }
 
 /** Primary models that may keep an explicit `priority` (Fast) request; everything else is forced to Standard. */
-export const PRIMARY_FAST_MODELS: ReadonlySet<string> = new Set(['gpt-6-luna']);
-export const FAST_HEADER = 'x-codex-fast';
+const PRIMARY_FAST_MODELS: ReadonlySet<string> = new Set(['gpt-6-luna']);
+const FAST_HEADER = 'x-codex-fast';
 
 /** Can be enabled independently of secondary-account routing. Native tool endpoints are untouched. */
 export function standardPrimaryFetch(upstream: UpstreamFetch): UpstreamFetch {

@@ -187,11 +187,10 @@ export const SDK_CATALOG_ENV = 'CURSOR_SDK_LOCAL_MODEL_CATALOG_JSON';
  * Hands the verified catalog to the SDK. Without it every Agent.create (one per turn, for the spare)
  * calls GET /v1/models itself, which Cursor limits to 30 a minute per key.
  */
-export function publishSdkCatalog(models: unknown[]): void {
+function publishSdkCatalog(models: unknown[]): void {
   const items = models.filter(isRecord).filter(item => typeof item.id === 'string');
   if (items.length) process.env[SDK_CATALOG_ENV] = JSON.stringify(items);
 }
-export function resetCursorProfileCache(): void { profileCache.clear(); lastGoodProfile.clear(); delete process.env[SDK_CATALOG_ENV]; }
 export async function verifyCursorProfile(options: Pick<CursorOptions, 'expectedEmail' | 'expectedUserId'>, key: string, lookups: CursorLookups, signal?: AbortSignal): Promise<unknown[]> {
   signal?.throwIfAborted();
   const cacheKey = sha256(Buffer.from(key)) + '|' + options.expectedEmail + '|' + options.expectedUserId;

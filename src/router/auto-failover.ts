@@ -14,7 +14,7 @@ const quotaFields = (fields: { type?: string | number; code?: string | number })
 export type AutoRouting = { router: SmartRouter; authFailed: (usage: string) => void; refreshUsage?: () => Promise<void> };
 type Context = { auto: string; conversation?: string; attempted: Set<string>; eligible?: Eligibility };
 
-export function isAccountAuthFailure(error: unknown): boolean {
+function isAccountAuthFailure(error: unknown): boolean {
   return error instanceof AccountAuthenticationError || error instanceof UpstreamStatusError && error.status === 401;
 }
 
@@ -208,7 +208,7 @@ export class AutoFailover {
 
 /** A retryable 503: Codex resends the turn, and the router routes it afresh (the refused account is
  * already quarantined, so the retry lands on the other kind of account with a matching dispatch path). */
-export class RedispatchError extends UpstreamStatusError {}
+class RedispatchError extends UpstreamStatusError {}
 function redispatch(from: string, to: string, auto: string): RedispatchError {
   logSafe('smart-redispatch', { auto, from, to });
   return new RedispatchError('Switching accounts; Codex will retry this turn', 503, {});
