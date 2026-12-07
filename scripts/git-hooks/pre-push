@@ -1,0 +1,3 @@
+#!/bin/sh
+# Local CI: the full check runs before every push (there is no hosted CI).
+exec bun run check

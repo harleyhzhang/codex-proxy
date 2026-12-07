@@ -299,7 +299,7 @@ export class SmartRouter {
 /** Treat the last observation as current: a stale usage endpoint (e.g. rate limited for minutes) is not
  * evidence the account is spent (Harley, Dec 4: failing a turn over telemetry is worse than going over).
  * Windows whose reset has passed are assumed reset. Never invents a snapshot for an unseen account. */
-export function assumeCurrent(snaps: Record<string, UsageSnapshot | undefined>, now: number, only?: Set<string>): Record<string, UsageSnapshot | undefined> {
+function assumeCurrent(snaps: Record<string, UsageSnapshot | undefined>, now: number, only?: Set<string>): Record<string, UsageSnapshot | undefined> {
   const out: Record<string, UsageSnapshot | undefined> = {};
   for (const [usage, snap] of Object.entries(snaps)) {
     if (!snap?.windows.length || (only && !only.has(usage))) { out[usage] = snap; continue; }

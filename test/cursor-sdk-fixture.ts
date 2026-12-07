@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { createCursorBackend, type CursorBackend, type CursorSdk, type SdkAgent, type SdkRun } from '../src/backends/cursor';
 import type { JsonRecord } from '../src/json';
 
-export type SdkEvent = { operation: string; [key: string]: unknown };
+type SdkEvent = { operation: string; [key: string]: unknown };
 type Tool = { description?: string; inputSchema?: JsonRecord; execute(args: unknown, context: JsonRecord): unknown };
 type Result = { content: Array<{ type: string; text?: string; mimeType?: string }>; isError?: boolean };
 
@@ -16,6 +16,7 @@ export function sdkError(name: string, message: string, fields: { status?: numbe
   return Object.assign(new Error(message), { name, ...fields });
 }
 
+/** @public Imported by a child-process script in cursor-native.test.ts. */
 export function scriptedSdk(options: { email?: string; userId?: string; models?: unknown[] } = {}) {
   const events: SdkEvent[] = [];
   const state = {

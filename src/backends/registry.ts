@@ -6,8 +6,8 @@ import { grokBackend } from './grok';
 import { configuredCursorBackend } from './cursor';
 import { withOpusQuotaFallback } from './quota-fallback';
 
-export const secondaryClaude = configuredClaudeAccount();
-export const additionalClaude = configuredAdditionalClaudeAccounts();
+const secondaryClaude = configuredClaudeAccount();
+const additionalClaude = configuredAdditionalClaudeAccounts();
 export const claudeAccounts = [...(secondaryClaude ? [secondaryClaude] : []), ...additionalClaude];
 
 const cursorBackend = configuredCursorBackend();
