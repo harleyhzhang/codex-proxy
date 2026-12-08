@@ -145,12 +145,12 @@ test('a tool call reaches Codex as a call and its result continues the same run,
 
 test('the agent for the next turn is ready before it starts', () => fixture(async f => {
   f.backend.prewarm?.(request('PLAIN'));
-  for (let i = 0; i < 100 && f.count('create') < 1; i++) await Bun.sleep(5);
-  expect(f.count('create')).toBe(1);
-  await f.backend.run(request('PLAIN'));
-  // The turn used the ready agent and a new one was readied behind it.
   for (let i = 0; i < 100 && f.count('create') < 2; i++) await Bun.sleep(5);
   expect(f.count('create')).toBe(2);
+  await f.backend.run(request('PLAIN'));
+  // The turn used the ready agent and a new one was readied behind it.
+  for (let i = 0; i < 100 && f.count('create') < 3; i++) await Bun.sleep(5);
+  expect(f.count('create')).toBe(3);
   expect(find(f, 'send')[0]?.agentId).toBe('agent-1');
 }));
 
@@ -407,7 +407,7 @@ test('a router that exits (restart, SIGTERM) leaves no agent folder behind', () 
     const scripted = scriptedSdk();
     const backend = createCursorBackend({ authFile: ${JSON.stringify(f.auth)}, cwd: ${JSON.stringify(f.root)}, expectedEmail: 'test@example.com', expectedUserId: 'fixture', prefix: 'exitfixture', label: 'Fixture', sdk: async () => scripted.sdk });
     await backend.run({ model: 'kimi-k3', input: [{ role: 'user', content: 'PLAIN' }], reasoning: { effort: 'high' } });
-    for (let i = 0; i < 100 && scripted.events.filter(e => e.operation === 'create').length < 2; i++) await Bun.sleep(5);
+    for (let i = 0; i < 100 && scripted.events.filter(e => e.operation === 'create').length < 3; i++) await Bun.sleep(5);
     process.once('SIGTERM', () => process.exit(143));
     console.log('ready');
     await new Promise(() => {});
@@ -416,8 +416,25 @@ test('a router that exits (restart, SIGTERM) leaves no agent folder behind', () 
   const reader = child.stdout.getReader();
   let out = '';
   while (!out.includes('ready')) { const { value, done } = await reader.read(); if (done) break; out += new TextDecoder().decode(value); }
-  expect((await readdir(f.root)).filter(name => name.startsWith('agent-'))).toHaveLength(1);
+  expect((await readdir(f.root)).filter(name => name.startsWith('agent-'))).toHaveLength(2);
   child.kill('SIGTERM');
   expect(await child.exited).toBe(143);
   expect((await readdir(f.root)).filter(name => name.startsWith('agent-'))).toEqual([]);
+}));
+
+test('prewarm fills a multi-spare pool so two parallel turns run without waiting on Agent.create', () => fixture(async f => {
+  const previousSpare = process.env.CURSOR_SPARE_AGENTS;
+  delete process.env.CURSOR_SPARE_AGENTS;
+  try {
+    f.backend.prewarm?.(request('PLAIN'));
+    for (let i = 0; i < 100 && f.count('create') < 2; i++) await Bun.sleep(5);
+    expect(f.count('create')).toBe(2);
+    const [a, b] = await Promise.all([f.backend.run(request('PLAIN')), f.backend.run(request('PLAIN'))]);
+    expect(a.text).toBe('hello');
+    expect(b.text).toBe('hello');
+    for (let i = 0; i < 100 && f.count('create') < 4; i++) await Bun.sleep(5);
+    expect(f.count('create')).toBe(4);
+  } finally {
+    if (previousSpare === undefined) delete process.env.CURSOR_SPARE_AGENTS; else process.env.CURSOR_SPARE_AGENTS = previousSpare;
+  }
 }));

@@ -3,7 +3,7 @@
 // accounts via native `account/rateLimits/read`, Claude accounts via the OAuth usage endpoint with the
 // profile's shared inference authorizer, so polling and inference never rotate separate token copies.
 import { createHash } from 'node:crypto';
-import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { appendFileSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { isRecord } from '../json';
 import { logSafe } from '../log';
@@ -142,6 +142,7 @@ export class UsagePoller {
   private lastAdmissionRefresh = 0;
   private failures = new Map<string, { count: number; retryAt: number }>();
   private probes = new Map<string, number>();
+  private routerSnapshotCache = new Map<string, { mtimeMs: number; size: number; snapshot?: UsageSnapshot }>();
   constructor(private sources: Record<string, UsageSource>, private stateDir: string, private intervalMs = 5 * 60_000,
     private options: { readClaudeUsage?: (configDir: string) => Promise<unknown>; probeClaudeLimits?: (configDir: string) => Promise<unknown>; authFailureCommand?: string[]; authRecoveryCommand?: string[] } = {}) {
     try { const saved: unknown = JSON.parse(readFileSync(join(stateDir, 'usage-snapshots.json'), 'utf8')); if (isRecord(saved)) this.polled = saved as Record<string, UsageSnapshot>; } catch {}
@@ -161,8 +162,16 @@ export class UsagePoller {
     for (const [id, source] of Object.entries(this.sources)) {
       if (source.kind !== 'claude' || !source.routerSnapshot) continue;
       const file = join(this.stateDir, source.routerSnapshot);
-      if (!existsSync(file)) continue;
-      try { const local = claudeRouterSnapshot(JSON.parse(readFileSync(file, 'utf8'))); if (local) out[id] = out[id] ? mergeUsageSnapshots(out[id]!, local) : local; } catch {}
+      let stat;
+      try { stat = statSync(file); } catch { this.routerSnapshotCache.delete(file); continue; }
+      let cached = this.routerSnapshotCache.get(file);
+      if (!cached || cached.mtimeMs !== stat.mtimeMs || cached.size !== stat.size) {
+        let snapshot: UsageSnapshot | undefined;
+        try { snapshot = claudeRouterSnapshot(JSON.parse(readFileSync(file, 'utf8'))); } catch {}
+        cached = { mtimeMs: stat.mtimeMs, size: stat.size, snapshot };
+        this.routerSnapshotCache.set(file, cached);
+      }
+      if (cached.snapshot) out[id] = out[id] ? mergeUsageSnapshots(out[id]!, cached.snapshot) : cached.snapshot;
     }
     // Credential health is independent of usage: a newer quota snapshot cannot revive a bad login.
     for (const id of Object.keys(this.unhealthy)) out[id] = { ...(out[id] ?? { updatedAt: 0, windows: [] }), blocked: 'authentication required', blockedUntil: null };
@@ -192,12 +201,19 @@ export class UsagePoller {
     catch { logSafe('account-health-save-failed'); }
   }
 
-  /** Await startup/in-progress renewal; stale cached usage gets one bounded refresh, not one per request. */
+  /** Cold-start missing usage awaits one poll; once snapshots exist, serve stale while refreshing in the background. */
   async ensureFresh(): Promise<void> {
-    if (this.polling) return this.polling;
     const now = Date.now() / 1000;
     const snapshots = this.snapshots();
-    if (now - this.lastAttempt >= 30 && Object.keys(this.sources).some(id => !snapshots[id] || now - snapshots[id]!.updatedAt >= 60)) await this.poll();
+    const ids = Object.keys(this.sources);
+    if (ids.some(id => !snapshots[id])) {
+      if (this.polling) return this.polling;
+      if (now - this.lastAttempt >= 30) await this.poll();
+      return;
+    }
+    if (!this.polling && now - this.lastAttempt >= 30 && ids.some(id => now - snapshots[id]!.updatedAt >= 60)) {
+      void this.poll();
+    }
   }
 
   /** Reservation pressure needs a new provider observation, even inside the normal cache TTL.
