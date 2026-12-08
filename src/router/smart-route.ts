@@ -100,9 +100,9 @@ export function scoreCandidate(c: Candidate, snap: UsageSnapshot | undefined, no
   return { ...base, usable: true, headroom, score: headroom * weight, reason: binding };
 }
 
-/** Personal accounts are a padded last resort (Harley, Dec 4): work included allowance, then work
- * overage, and only when no work account can serve, a personal account still under `personalBlockAt`.
- * Personal is never billed overage. All blocked: a placeholder slug; dispatch must check its usable score. */
+/** Order (Harley, Dec 7): work included allowance, then personal included allowance under
+ * `personalBlockAt`, then work overage. Personal is never billed overage. All blocked: a placeholder
+ * slug; dispatch must check its usable score. */
 export function rank(candidates: Candidate[], snaps: Record<string, UsageSnapshot | undefined>, now: number, p: SmartPolicy = DEFAULT_POLICY, overflow = false): { pick: string; scores: Score[] } {
   const work = candidates.filter(c => c.tier === 'work');
   const fallback = candidates.filter(c => c.tier !== 'work');
@@ -110,7 +110,7 @@ export function rank(candidates: Candidate[], snaps: Record<string, UsageSnapsho
   const primary = rankPool(work, snaps, now, p, overflow);
   let pick = primary.pick;
   let others: Score[];
-  if (primary.scores.some(s => s.usable)) {
+  if (primary.scores.some(s => s.usable && !s.paid)) {
     others = fallback.map(c => ({ ...scoreCandidate(c, snaps[c.usage], now, padded(p)), usable: false, score: 0, reason: 'fallback: work account available' }));
   } else {
     const second = rankPool(fallback, snaps, now, padded(p), false);
