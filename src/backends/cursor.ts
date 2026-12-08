@@ -70,14 +70,22 @@ function assertCursorControls(request: ResponsesBody): void {
 const TRANSIENT_RUN_ERROR = /rate.?limit|too many requests|\b429\b|\b50[234]\b|overload|capacity|temporar|unavailable|internal error|try again|timed? ?out|upstream|gateway/i;
 const short = (text: string) => text.replace(/\s+/g, ' ').trim().slice(0, 160);
 
+const LADDER = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
+
 export function cursorSelection(model: string, effort = 'high', fastest = false): JsonRecord {
   if (!Object.hasOwn(CURSOR_MODELS, model)) throw new CursorError('Unsupported Cursor model');
   const spec = CURSOR_MODELS[model as CursorModel];
   // Codex can carry another model's effort into the first turns after a model switch (a chat forked from
-  // a medium-effort model sent Kimi `medium`, 2026-11-12). The catalog already advertises that an effort
-  // a model lacks falls back to its strongest, so the request does the same instead of failing the turn.
+  // a medium-effort model sent Kimi `medium`, 2026-11-12), and headless callers ask for `medium`/`low`.
+  // An effort the model lacks becomes the nearest level at or above it (Kimi medium -> high, not max:
+  // max made medium requests the slowest runs); unknown names (`ultra`) still take the strongest.
   const efforts: readonly string[] = spec.efforts;
-  if (!efforts.includes(effort)) { logSafe('cursor-effort-coerced', { model, requested: String(effort).replace(/[^a-z]/gi, '').slice(0, 16), used: efforts.at(-1) }); effort = efforts.at(-1)!; }
+  if (!efforts.includes(effort)) {
+    const at = LADDER.indexOf(effort);
+    const used = at < 0 ? efforts.at(-1)! : efforts.find(e => LADDER.indexOf(e) >= at) ?? efforts.at(-1)!;
+    logSafe('cursor-effort-coerced', { model, requested: String(effort).replace(/[^a-z]/gi, '').slice(0, 16), used });
+    effort = used;
+  }
   return { id: model, params: [{ id: spec.parameter, value: effort }, ...(spec.context ? [{ id: 'context', value: spec.context }] : []), ...(spec.fast ? [{ id: 'fast', value: fastest ? 'true' : 'false' }] : [])] };
 }
 

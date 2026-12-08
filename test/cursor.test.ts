@@ -66,8 +66,10 @@ test('Cursor model parameters are family specific and unsupported effort is refu
  expect(cursorSelection('grok-4.7','xhigh').params).toContainEqual({id:'reasoning_effort',value:'xhigh'});
  expect(()=>cursorSelection('gpt-5.6-sol','none')).toThrow();
  expect(()=>cursorSelection('auto','high')).toThrow();
- // An effort carried over from another model falls back to the strongest the model has.
- expect(cursorSelection('kimi-k3','medium').params).toEqual([{id:'reasoning',value:'max'}]);
+ // A missing effort takes the nearest level at or above it; unknown names take the strongest.
+ expect(cursorSelection('kimi-k3','medium').params).toEqual([{id:'reasoning',value:'high'}]);
+ expect(cursorSelection('kimi-k3','minimal').params).toEqual([{id:'reasoning',value:'low'}]);
+ expect(cursorSelection('gemini-4-neon','max').params).toContainEqual({id:'reasoning_effort',value:'xhigh'});
  expect(cursorSelection('grok-4.7','ultra').params).toContainEqual({id:'reasoning_effort',value:'xhigh'});
 });
 test('Cursor verifies both email and stable user id before inference',()=>{
