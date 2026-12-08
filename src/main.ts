@@ -5,6 +5,7 @@ import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { loadConfig } from './config';
 import { log } from './log';
+import { BACKENDS } from './backends/registry';
 import { startRouter } from './router/server';
 import { transportError } from './transport';
 
@@ -52,4 +53,10 @@ const server = startRouter({
   primaryStandard: config.primaryStandard,
   upstreamWebSocket: true,
 });
+for (const backend of BACKENDS) {
+  const model = Object.keys(backend.models)[0];
+  if (model && backend.prewarm) {
+    try { backend.prewarm({ model, input: [] }); } catch {}
+  }
+}
 console.log(`codex-subscription-proxy listening on http://127.0.0.1:${server.port}`);

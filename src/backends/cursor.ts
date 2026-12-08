@@ -294,7 +294,7 @@ class CursorRuntime {
   private readonly admission = new Admission('Cursor', positiveInt('CURSOR_MAX_ACTIVE', 8), positiveInt('PROVIDER_MAX_QUEUED', 64));
   private readonly heldRuns = new Map<string, RunSession>();
   private readonly sessions = new Set<RunSession>();
-  private readonly spares = new Map<string, Promise<Spare>>();
+  private readonly spares = new Map<string, Promise<Spare>[]>();
   private sdkLoad?: Promise<CursorSdk>;
   /** The model the next ready agent starts with; each send names its own, so this only spares a switch. */
   private lastSelection = cursorSelection('kimi-k3');
@@ -308,14 +308,14 @@ class CursorRuntime {
 
   async close(): Promise<void> {
     await Promise.all([...this.sessions].map(session => this.endRun(session, 'Router shutting down')));
-    const spares = [...this.spares.values()];
+    const spares = [...this.spares.values()].flat();
     this.spares.clear();
     await Promise.all(spares.map(spare => spare.then(value => this.dispose(value), () => {})));
   }
 
-  /** Readies an agent when a chat opens, so its first turn skips agent setup. Never throws. */
+  /** Readies warm agents ahead of turns, so parallel or cold turns skip agent setup. Never throws. */
   prewarm(): void {
-    try { void this.spare(readCursorKey(this.options)).catch(() => {}); } catch {}
+    try { this.topUpSpares(readCursorKey(this.options)); } catch {}
   }
 
   /** A new agent with no tools of its own; each turn chooses the model and Codex's tools when it sends. */
@@ -337,28 +337,50 @@ class CursorRuntime {
     } catch (error) { liveDirs.delete(dir); await rm(dir, { recursive: true, force: true }); throw error; }
   }
 
-  /** The ready agent for this login, created ahead of its turn. */
-  private spare(key: string): Promise<Spare> {
-    for (const stale of this.spares.keys()) if (stale !== key) { const old = this.spares.get(stale)!; this.spares.delete(stale); void old.then(value => this.dispose(value), () => {}); }
-    let spare = this.spares.get(key);
-    if (!spare) {
-      spare = this.createAgent(key);
-      this.spares.set(key, spare);
-      spare.catch(() => { if (this.spares.get(key) === spare) this.spares.delete(key); });
-    }
-    return spare;
+  private spareTarget(): number {
+    return nonNegativeInt('CURSOR_SPARE_AGENTS', 2);
   }
 
-  /** Takes the ready agent and readies the next one. */
+  private dropStaleSpares(key: string): void {
+    for (const stale of [...this.spares.keys()]) {
+      if (stale === key) continue;
+      const old = this.spares.get(stale) ?? [];
+      this.spares.delete(stale);
+      for (const spare of old) void spare.then(value => this.dispose(value), () => {});
+    }
+  }
+
+  /** Fills the warm pool up to CURSOR_SPARE_AGENTS (default 2) for this login. */
+  private topUpSpares(key: string): void {
+    this.dropStaleSpares(key);
+    const target = this.spareTarget();
+    if (!target) return;
+    let queue = this.spares.get(key);
+    if (!queue) { queue = []; this.spares.set(key, queue); }
+    while (queue.length < target) {
+      const created = this.createAgent(key);
+      queue.push(created);
+      created.catch(() => {
+        const current = this.spares.get(key);
+        if (!current) return;
+        const idx = current.indexOf(created);
+        if (idx !== -1) current.splice(idx, 1);
+        if (!current.length) this.spares.delete(key);
+      });
+    }
+  }
+
+  /** Takes the oldest ready agent and immediately tops up the warm pool in the background. */
   private async takeAgent(key: string, signal: AbortSignal): Promise<Spare> {
-    for (const stale of this.spares.keys()) if (stale !== key) { const old = this.spares.get(stale)!; this.spares.delete(stale); void old.then(value => this.dispose(value), () => {}); }
-    const spare = this.spare(key);
-    this.spares.delete(key);
+    this.dropStaleSpares(key);
+    const queue = this.spares.get(key);
+    const spare = queue?.shift() ?? this.createAgent(key);
+    if (queue && !queue.length) this.spares.delete(key);
     const taken = await abortable(spare, signal).catch((error: unknown) => {
       if (signal.aborted) void spare.then(value => this.dispose(value), () => {});
       throw error;
     });
-    if (nonNegativeInt('CURSOR_SPARE_AGENTS', 1)) void this.spare(key).catch(() => {});
+    this.topUpSpares(key);
     return taken;
   }
 

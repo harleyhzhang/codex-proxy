@@ -781,3 +781,53 @@ test('an auto route whose accounts are all local still serves turns that merely 
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test('ensureFresh blocks only when cold; stale snapshots serve immediately while refreshing in the background', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'usage-swr-'));
+  let calls = 0;
+  let release!: () => void;
+  let gate: Promise<void> = Promise.resolve();
+  const source = { team: { kind: 'claude' as const, configDir: '/fixture', routerSnapshot: 'team.json' } };
+  const readUsage = async () => {
+    calls++;
+    await gate;
+    return { seven_day: { utilization: calls * 10, resets_at: new Date(Date.now() + 86400000).toISOString() } };
+  };
+  try {
+    // Cold start with no saved snapshots: ensureFresh awaits initial poll.
+    const cold = new UsagePoller(source, dir, 60_000, { readClaudeUsage: readUsage });
+    await cold.ensureFresh();
+    expect(calls).toBe(1);
+    expect(cold.snapshots().team?.windows[0]?.used).toBe(0.1);
+
+    // Write a stale cached snapshot (120s old) and start a new poller with a slow upstream poll.
+    const staleAt = Math.floor(Date.now() / 1000) - 120;
+    await writeFile(join(dir, 'usage-snapshots.json'), JSON.stringify({
+      team: { updatedAt: staleAt, windows: [{ name: 'seven_day', used: 0.25, resetsAt: null, minutes: 10080 }] },
+    }));
+    gate = new Promise<void>(resolve => { release = resolve; });
+    const warm = new UsagePoller(source, dir, 60_000, { readClaudeUsage: readUsage });
+    const t0 = performance.now();
+    await warm.ensureFresh();
+    expect(performance.now() - t0).toBeLessThan(50);
+    expect(calls).toBe(2);
+    expect(warm.snapshots().team?.windows[0]?.used).toBe(0.25);
+
+    // Background refresh completes and updates the cached snapshot without blocking a second caller.
+    await warm.ensureFresh();
+    expect(calls).toBe(2);
+    release();
+    for (let i = 0; i < 50 && warm.snapshots().team?.windows[0]?.used === 0.25; i++) await Bun.sleep(5);
+    expect(warm.snapshots().team?.windows[0]?.used).toBe(0.2);
+
+    // Per-response router snapshot file is reflected immediately when modified on disk.
+    await writeFile(join(dir, 'team.json'), JSON.stringify({
+      updated_at: Math.floor(Date.now() / 1000) + 5,
+      seven_day: { used_percent: 42, resets_at: null, window_minutes: 10080 },
+    }));
+    expect(warm.snapshots().team?.windows.find(w => w.name === 'seven_day')?.used).toBe(0.42);
+  } finally {
+    release?.();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
