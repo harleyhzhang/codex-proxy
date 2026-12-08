@@ -21,7 +21,10 @@ export type UsageSnapshot = {
   blocked?: string;
   blockedUntil?: number | null;
 };
-export type Candidate = { slug: string; usage: string; tier: 'work' | 'personal'; creditWeight?: number };
+/** work: a work subscription's included allowance (then its paid overage, last). personal: Harley's own
+ * included allowance, padded and never billed. pooled: the same model through a prepaid team pool
+ * (Whop's Cursor seat); it serves after personal and before any work overage is billed. */
+export type Candidate = { slug: string; usage: string; tier: 'work' | 'personal' | 'pooled'; creditWeight?: number };
 export type SmartPolicy = {
   personalWeight: number; // personal accounts are a buffer: their score is multiplied by this
   cap: number;            // a window far under pace cannot dominate beyond this headroom
@@ -100,25 +103,46 @@ export function scoreCandidate(c: Candidate, snap: UsageSnapshot | undefined, no
   return { ...base, usable: true, headroom, score: headroom * weight, reason: binding };
 }
 
-/** Order (Harley, Dec 7): work included allowance, then personal included allowance under
- * `personalBlockAt`, then work overage. Personal is never billed overage. All blocked: a placeholder
- * slug; dispatch must check its usable score. */
+/** Order (Harley, Dec 7-8: "minimize OVERAGES"): work included allowance, then personal included allowance
+ * under `personalBlockAt`, then the prepaid pool (same model through Whop's Cursor seat), then work overage.
+ * Personal is never billed. All blocked: a placeholder slug; dispatch must check its usable score. */
 export function rank(candidates: Candidate[], snaps: Record<string, UsageSnapshot | undefined>, now: number, p: SmartPolicy = DEFAULT_POLICY, overflow = false): { pick: string; scores: Score[] } {
   const work = candidates.filter(c => c.tier === 'work');
   const fallback = candidates.filter(c => c.tier !== 'work');
-  if (!work.length || !fallback.length) return rankPool(candidates, snaps, now, fallback.length ? padded(p) : p, overflow);
+  if (!work.length) return rankFallback(fallback, snaps, now, p);
+  if (!fallback.length) return rankPool(candidates, snaps, now, p, overflow);
   const primary = rankPool(work, snaps, now, p, overflow);
   let pick = primary.pick;
   let others: Score[];
   if (primary.scores.some(s => s.usable && !s.paid)) {
-    others = fallback.map(c => ({ ...scoreCandidate(c, snaps[c.usage], now, padded(p)), usable: false, score: 0, reason: 'fallback: work account available' }));
+    others = fallback.map(c => ({ ...scoreCandidate(c, snaps[c.usage], now, policyFor(c, p)), usable: false, score: 0, reason: 'fallback: work account available' }));
   } else {
-    const second = rankPool(fallback, snaps, now, padded(p), false);
+    const second = rankFallback(fallback, snaps, now, p);
     others = second.scores;
     if (others.some(s => s.usable)) pick = second.pick;
   }
   const all = [...primary.scores, ...others];
   return { pick, scores: candidates.map(c => all.find(s => s.slug === c.slug)!) };
+}
+
+/** Personal first, then pooled; neither is ever billed. */
+function rankFallback(fallback: Candidate[], snaps: Record<string, UsageSnapshot | undefined>, now: number, p: SmartPolicy): { pick: string; scores: Score[] } {
+  const personal = fallback.filter(c => c.tier === 'personal');
+  const pooled = fallback.filter(c => c.tier === 'pooled');
+  const first = personal.length ? rankPool(personal, snaps, now, padded(p), false) : undefined;
+  if (first?.scores.some(s => s.usable) || !pooled.length) {
+    const rest = pooled.map(c => ({ ...scoreCandidate(c, snaps[c.usage], now, p), usable: false, score: 0, reason: 'fallback: personal account available' }));
+    const all = [...(first?.scores ?? []), ...rest];
+    return { pick: first?.pick ?? fallback[0]!.slug, scores: fallback.map(c => all.find(s => s.slug === c.slug)!) };
+  }
+  const second = rankPool(pooled, snaps, now, p, false);
+  const all = [...(first?.scores ?? []), ...second.scores];
+  const pick = second.scores.some(s => s.usable) ? second.pick : (first?.pick ?? second.pick);
+  return { pick, scores: fallback.map(c => all.find(s => s.slug === c.slug)!) };
+}
+
+function policyFor(c: Candidate, p: SmartPolicy): SmartPolicy {
+  return c.tier === 'personal' ? padded(p) : p;
 }
 
 function padded(p: SmartPolicy): SmartPolicy {
@@ -332,7 +356,7 @@ export function loadSmartConfig(stateDir: string): SmartConfig | undefined {
   for (const [slug, list] of Object.entries(raw.routes)) {
     if (!/^auto-[a-z0-9.-]+$/.test(slug) || !Array.isArray(list) || !list.length) throw new Error(`Invalid smart route ${slug}`);
     routes[slug] = list.map(entry => {
-      if (!isRecord(entry) || typeof entry.slug !== 'string' || typeof entry.usage !== 'string' || (entry.tier !== 'work' && entry.tier !== 'personal')) throw new Error(`Invalid candidate in ${slug}`);
+      if (!isRecord(entry) || typeof entry.slug !== 'string' || typeof entry.usage !== 'string' || (entry.tier !== 'work' && entry.tier !== 'personal' && entry.tier !== 'pooled')) throw new Error(`Invalid candidate in ${slug}`);
       const creditWeight = num(entry.creditWeight);
       if (entry.creditWeight !== undefined && (creditWeight === undefined || creditWeight <= 0)) throw new Error(`Invalid credit weight in ${slug}`);
       return { slug: entry.slug, usage: entry.usage, tier: entry.tier, ...(creditWeight !== undefined ? { creditWeight } : {}) };

@@ -68,7 +68,7 @@ export class AutoFailover {
         }
       }
       if (picked(selected)) {
-        logSafe('smart-route-personal-fallback', { auto, slug: selected.slug, reasons: selected.scores.map(s => `${s.slug}:${s.reason}`).join(' ') });
+        logSafe(picked(selected)?.tier === 'pooled' ? 'smart-route-pooled-fallback' : 'smart-route-personal-fallback', { auto, slug: selected.slug, reasons: selected.scores.map(s => `${s.slug}:${s.reason}`).join(' ') });
         return { ...selected, overflow, lenient: false };
       }
       if (!refreshed && this.routing.refreshUsage) {
