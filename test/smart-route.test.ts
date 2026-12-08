@@ -245,3 +245,32 @@ test('an optional hosted-tool preference falls back to the whole route instead o
   const none: Eligibility = Object.assign(() => 'no', { optional: true });
   expect(router.resolve('auto-gpt-6.2-sol', undefined, false, false, none).slug).toBe('whop-gpt-6.2-sol');
 });
+
+test('the same model through a prepaid pool serves before any work overage, and after personal', () => {
+  const over = { overage: true, credits: { enabled: true, used: 0, limit: null, observedAt: now, resetsAt: null, currency: 'USD' } };
+  const route: Candidate[] = [
+    { slug: 'whop-claude-opus-5-5', usage: 'whop', tier: 'work', creditWeight: 1 },
+    { slug: 'claude-opus-5-5', usage: 'personal', tier: 'personal' },
+    { slug: 'whop-cursor-claude-opus-5-5', usage: 'cursor', tier: 'pooled' },
+  ];
+  const cursor = unmeteredSnapshot(now);
+  // work included room first
+  expect(rank(route, { whop: week(0.5, 3.5, over), personal: week(0, 3.5), cursor }, now).pick).toBe('whop-claude-opus-5-5');
+  // then personal included room
+  expect(rank(route, { whop: week(1, 3.5, over), personal: week(0.2, 3.5), cursor }, now).pick).toBe('claude-opus-5-5');
+  // personal padded out: the pool, never paid credits
+  for (const overflow of [false, true]) {
+    const r = rank(route, { whop: week(1, 3.5, over), personal: week(0.9, 3.5), cursor }, now, DEFAULT_POLICY, overflow);
+    expect(r.pick).toBe('whop-cursor-claude-opus-5-5');
+  }
+  // pool refused (quota): work overage is the last resort
+  const blocked = { ...cursor, blocked: 'usage limit', blockedUntil: now + 3600 };
+  expect(rank(route, { whop: week(1, 3.5, over), personal: week(0.9, 3.5), cursor: blocked }, now, DEFAULT_POLICY, true).pick).toBe('whop-claude-opus-5-5');
+  expect(loadSmartConfig(writeRoutes({ 'auto-claude-opus-5-5': route }))?.routes['auto-claude-opus-5-5']?.[2]?.tier).toBe('pooled');
+});
+
+function writeRoutes(routes: Record<string, Candidate[]>): string {
+  const dir = mkdtempSync(join(tmpdir(), 'routes-'));
+  writeFileSync(join(dir, 'smart-routes.json'), JSON.stringify({ routes }));
+  return dir;
+}

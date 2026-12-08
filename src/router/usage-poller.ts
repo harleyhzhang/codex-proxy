@@ -15,7 +15,7 @@ export type UsageSource =
   | { kind: 'codex'; home: string; binary: string }
   | { kind: 'claude'; configDir: string; routerSnapshot?: string }
   // A supplier with no usage endpoint (a Cursor seat). Always reads as unused, so put it on a route
-  // as a `personal`-tier candidate: it serves only when every work account is unusable.
+  // as a `pooled`-tier candidate: it serves only when no work or personal included allowance can.
   | { kind: 'unmetered' };
 
 const MONTH_MIN = 30 * 1440;
