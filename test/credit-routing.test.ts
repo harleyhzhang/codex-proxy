@@ -14,14 +14,14 @@ const snapshot = (used = 1, creditUsed = 0): UsageSnapshot => ({ updatedAt: now,
 });
 const exhausted = () => ({ team: snapshot(), preferred: snapshot(), personal: snapshot() });
 
-test('paid fallback is opt-in, starts after every work included budget, and precedes personal', () => {
+test('paid fallback is opt-in and starts after every work and personal included budget', () => {
   const snaps = exhausted();
   let result = rank(candidates, snaps, now);
   expect(result.pick).toBe('preferred-opus');
   expect(result.scores.find(s => s.slug === result.pick)).toMatchObject({ paid: true, usable: true });
   snaps.personal = snapshot(0.5);
-  expect(rank(candidates, snaps, now).pick).toBe('preferred-opus');
-  // without work credits, personal (padded, never billed) is the last resort
+  expect(rank(candidates, snaps, now).pick).toBe('personal-opus');
+  // personal is padded and never billed
   result = rank(candidates.map(c => ({ ...c, creditWeight: undefined })), snaps, now);
   expect(result.pick).toBe('personal-opus');
   expect(result.scores.some(s => s.paid && s.usable)).toBe(false);

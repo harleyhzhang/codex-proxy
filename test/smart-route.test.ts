@@ -27,7 +27,7 @@ test('prefers the work account furthest under pace', () => {
   expect(r.pick).toBe('fastwhop-claude-opus-5-5');
 });
 
-test('personal is a padded last resort: only when no work account can serve, never at or past 90%', () => {
+test('personal included room serves after work included and before work overage, never at or past 90%', () => {
   expect(rank(opus, { whop: week(0.5, 3.5), fastwhop: week(0.5, 3.5), personal: week(0, 3.5) }, now).pick).toBe('whop-claude-opus-5-5');
   // hot work accounts still beat an idle personal one
   expect(rank(opus, { whop: week(0.85, 3.5), fastwhop: week(0.8, 3.5), personal: week(0.1, 3.5) }, now).pick).toBe('fastwhop-claude-opus-5-5');
@@ -35,10 +35,13 @@ test('personal is a padded last resort: only when no work account can serve, nev
   const padded = rank(opus, { whop: week(1, 3.5), fastwhop: week(1, 3.5), personal: week(0.9, 3.5) }, now);
   expect(padded.scores.every(s => !s.usable)).toBe(true);
   expect(padded.pick).toBe('whop-claude-opus-5-5');
-  // work overage is preferred over personal included room
+  // personal included room is used before work overage is billed
   const over = { overage: true, credits: { enabled: true, used: 0, limit: null, observedAt: now, resetsAt: null, currency: 'USD' } };
   const paid = opus.map(c => c.tier === 'work' ? { ...c, creditWeight: 1 } : c);
-  expect(rank(paid, { whop: week(1, 3.5, over), fastwhop: week(1, 3.5, over), personal: week(0, 3.5) }, now).pick).toBe('whop-claude-opus-5-5');
+  expect(rank(paid, { whop: week(1, 3.5, over), fastwhop: week(1, 3.5, over), personal: week(0, 3.5) }, now).pick).toBe('claude-opus-5-5');
+  expect(rank(paid, { whop: week(1, 3.5, over), fastwhop: week(1, 3.5, over), personal: week(0, 3.5) }, now, DEFAULT_POLICY, true).pick).toBe('claude-opus-5-5');
+  // personal padded out: work overage serves
+  expect(rank(paid, { whop: week(1, 3.5, over), fastwhop: week(1, 3.5, over), personal: week(0.9, 3.5) }, now).pick).not.toBe('claude-opus-5-5');
 });
 
 test('uses allowance up to the actual limit, including billed and session windows', () => {
