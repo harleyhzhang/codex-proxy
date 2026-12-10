@@ -232,6 +232,12 @@ export function startRouter(options: RouterOptions) {
   }
 
   const bridgeFlights = new Map<string, BridgeFlight>();
+  // The caller's own account first, then each secondary GPT account, which may have written the ciphertext.
+  const primaryBridgeModels = options.bridgeModels ?? DEFAULT_BRIDGE_MODELS;
+  const bridgeModels = [
+    ...primaryBridgeModels,
+    ...accountOptions.flatMap(account => (account.models ?? primaryBridgeModels).map(model => `${account.prefix}-${model}`)),
+  ];
 
   /** A bridge that reads OpenAI ciphertext with the caller's own credentials. */
   const bridgeFor = (headers: Headers): CompactionBridge | undefined => {
@@ -241,7 +247,7 @@ export function startRouter(options: RouterOptions) {
     const scope = sha256(JSON.stringify(Array.from(forwarded.entries()).sort(([a], [b]) => a.localeCompare(b))));
     const call = (body: ResponsesBody, signal?: AbortSignal) =>
       postJson(upstreamFetch, '/responses', forwarded, body, signal ? AbortSignal.any([signal, AbortSignal.timeout(BRIDGE_TIMEOUT_MS)]) : AbortSignal.timeout(BRIDGE_TIMEOUT_MS));
-    return new CompactionBridge(codec, join(stateDir, 'bridged'), call, options.bridgeModels ?? DEFAULT_BRIDGE_MODELS, { scope, jobs: bridgeFlights });
+    return new CompactionBridge(codec, join(stateDir, 'bridged'), call, bridgeModels, { scope, jobs: bridgeFlights });
   };
 
   /** Validates routing, expands history and makes GPT-only content readable for the target model. */

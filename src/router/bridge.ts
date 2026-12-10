@@ -156,29 +156,40 @@ export class CompactionBridge {
     const file = Bun.file(join(this.dir, `${key}.cap`));
     if (await file.exists()) return this.codec.open(await file.text());
 
+    // Ciphertext is readable only by the OpenAI account that wrote it: a helper on a work account
+    // writes messages its personal-account parent cannot read. Try every GPT account in order.
     let lastStatus = 0;
+    let lastError: unknown;
     for (const model of this.models) {
       signal.throwIfAborted();
-      const response = await this.fetchUpstream({
-        model,
-        instructions: BRIDGE_INSTRUCTIONS,
-        input: [
-          agentItem ?? { type: 'compaction', encrypted_content: encrypted },
-          { type: 'message', role: 'user', content: [{ type: 'input_text', text: agentItem ? AGENT_PROMPT : SUMMARY_PROMPT }] },
-        ],
-        tools: [],
-        tool_choice: 'auto',
-        parallel_tool_calls: false,
-        store: false,
-        stream: true,
-        include: [],
-      }, signal);
+      let response: Response;
+      try {
+        response = await this.fetchUpstream({
+          model,
+          instructions: BRIDGE_INSTRUCTIONS,
+          input: [
+            agentItem ?? { type: 'compaction', encrypted_content: encrypted },
+            { type: 'message', role: 'user', content: [{ type: 'input_text', text: agentItem ? AGENT_PROMPT : SUMMARY_PROMPT }] },
+          ],
+          tools: [],
+          tool_choice: 'auto',
+          parallel_tool_calls: false,
+          store: false,
+          stream: true,
+          include: [],
+        }, signal);
+      } catch (error) {
+        signal.throwIfAborted();
+        log.warn('bridge-upstream-error', { model, error: error instanceof Error ? error.name : 'unknown' });
+        lastError = error;
+        continue;
+      }
       lastStatus = response.status;
       if (!response.ok) {
         const { detail, fields } = await upstreamFailure(response);
-        log.warn('bridge-upstream', { model, status: response.status });
-        if (response.status === 401 || response.status === 403 || response.status === 429) throw new UpstreamStatusError('OpenAI history restoration unavailable', response.status, fields);
-        if (response.status >= 500) throw new UpstreamStatusError(`OpenAI history restoration failed${detail ? `: ${detail}` : ''}`, response.status, fields);
+        log.warn('bridge-upstream', { model, status: response.status, code: fields.code, type: fields.type });
+        if (response.status === 401 || response.status === 403 || response.status === 429) lastError = new UpstreamStatusError('OpenAI history restoration unavailable', response.status, fields);
+        else if (response.status >= 500) lastError = new UpstreamStatusError(`OpenAI history restoration failed${detail ? `: ${detail}` : ''}`, response.status, fields);
         continue;
       }
 
@@ -207,6 +218,7 @@ export class CompactionBridge {
       return text;
     }
 
+    if (lastError instanceof UpstreamStatusError) throw lastError;
     if (agentItem) {
       throw new BackendError(
         `Encrypted GPT helper task could not be restored (HTTP ${lastStatus}); no task was sent to the subscription model`,

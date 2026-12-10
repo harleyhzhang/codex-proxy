@@ -80,3 +80,25 @@ test('the last cancelled waiter aborts upstream work; a fresh flight survives la
     expect(await bridge.summary('gAAAA-fixture')).toBe('complete summary'); expect(calls).toBe(2);
   } finally { release.resolve(); await first; await rm(dir, { recursive: true, force: true }); }
 });
+
+test('a helper message written by another GPT account is read through that account after the caller gets 400', async () => {
+  const dir = await mkdtemp('/tmp/bridge-account-'); const seen: string[] = [];
+  const agentSuccess = () => sse([{ type: 'response.output_text.delta', delta: '{"message":"review PR 1"}' }, { type: 'response.completed', response: { status: 'completed' } }]);
+  const bridge = new CompactionBridge(codec, dir, async body => {
+    seen.push(String(body.model));
+    if (body.model === 'work-gpt-b') return agentSuccess();
+    if (body.model === 'work-gpt-a') throw new Error('catalog row missing');
+    return new Response('{"error":{"code":"invalid_encrypted_content"}}', { status: 400 });
+  }, ['gpt-a', 'work-gpt-a', 'work-gpt-b']);
+  try {
+    expect(await bridge.agentText({ type: 'agent_message', content: [] }, 'gAAAA-work')).toBe('review PR 1');
+    expect(seen).toEqual(['gpt-a', 'work-gpt-a', 'work-gpt-b']);
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
+test('a caller quota error is reported when no other account can read the ciphertext', async () => {
+  const dir = await mkdtemp('/tmp/bridge-quota-');
+  const bridge = new CompactionBridge(codec, dir, async body => new Response(body.model === 'gpt-a' ? '{"error":{"code":"usage_limit_reached"}}' : '{}', { status: body.model === 'gpt-a' ? 429 : 400 }), ['gpt-a', 'work-gpt-a']);
+  try { await expect(bridge.summary('gAAAA-quota')).rejects.toBeInstanceOf(UpstreamStatusError); }
+  finally { await rm(dir, { recursive: true, force: true }); }
+});
