@@ -264,6 +264,10 @@ export class CompactionBridge {
       if (!response.ok) {
         const { detail, fields } = await upstreamFailure(response);
         log.warn('bridge-upstream', { model, status: response.status, code: fields.code, type: fields.type });
+        if (fields.code === 'invalid_prompt') {
+          if (agentItem) await Bun.write(refusedFile, '');
+          throw new UpstreamStatusError(`OpenAI history restoration failed${detail ? `: ${detail}` : ''}`, response.status, fields);
+        }
         if (response.status === 401 || response.status === 403 || response.status === 429) lastError = new UpstreamStatusError('OpenAI history restoration unavailable', response.status, fields);
         else if (response.status >= 500) lastError = new UpstreamStatusError(`OpenAI history restoration failed${detail ? `: ${detail}` : ''}`, response.status, fields);
         continue;

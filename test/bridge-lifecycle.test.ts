@@ -128,6 +128,16 @@ test('a helper message OpenAI refuses to restate becomes a notice, and the refus
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
 
+test('a refusal returned as a plain HTTP 400 is handled the same way', async () => {
+  const dir = await mkdtemp('/tmp/bridge-refused-400-'); let calls = 0;
+  const bridge = new CompactionBridge(codec, dir, async () => { calls++; return new Response('{"error":{"type":"invalid_request_error","code":"invalid_prompt","message":"flagged"}}', { status: 400 }); }, ['gpt-a', 'work-gpt-a']);
+  const item = { type: 'agent_message', content: [{ type: 'encrypted_content', encrypted_content: 'gAAAA-400' }] };
+  try {
+    for (let turn = 0; turn < 2; turn++) expect((await restoreAgentMessages([item], bridge))[0]?.content?.[0]).toMatchObject({ text: expect.stringContaining('declined to restate') });
+    expect(calls).toBe(1);
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
 test('a refused compaction summary still fails the turn', async () => {
   const dir = await mkdtemp('/tmp/bridge-refused-summary-');
   const bridge = new CompactionBridge(codec, dir, async () => flagged(), ['gpt-a']);
