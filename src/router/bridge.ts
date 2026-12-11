@@ -74,6 +74,44 @@ export function dropForeignReasoning(body: ResponsesBody): ResponsesBody {
   return input.length === body.input.length ? body : { ...body, input };
 }
 
+/** The value without any boolean `encrypted` keys, or the same value when it has none. */
+function withoutEncryptedMarkers(schema: unknown): unknown {
+  if (Array.isArray(schema)) {
+    const items = schema.map(withoutEncryptedMarkers);
+    return items.some((item, index) => item !== schema[index]) ? items : schema;
+  }
+  if (!isRecord(schema)) return schema;
+  let changed = false;
+  const next: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(schema)) {
+    if (key === 'encrypted' && typeof value === 'boolean') { changed = true; continue; }
+    const mapped = withoutEncryptedMarkers(value);
+    if (mapped !== value) changed = true;
+    next[key] = mapped;
+  }
+  return changed ? next : schema;
+}
+
+/**
+ * Codex marks inter-agent message arguments `encrypted`, so GPT writes them as OpenAI ciphertext.
+ * Any agent in the chat may be a subscription model, which can only read that ciphertext by asking
+ * GPT to restate it, and OpenAI refuses some restatements outright. GPT writes them as text instead.
+ */
+export function dropArgumentEncryption(body: ResponsesBody): ResponsesBody {
+  const tools = withoutEncryptedMarkers(body.tools) as ResponsesBody['tools'];
+  let changed = tools !== body.tools;
+  const input = Array.isArray(body.input)
+    ? body.input.map((item) => {
+        if (item?.type !== 'tool_search_output' && item?.type !== 'additional_tools') return item;
+        const loaded = withoutEncryptedMarkers(item.tools) as ResponseInputItem['tools'];
+        if (loaded === item.tools) return item;
+        changed = true;
+        return { ...item, tools: loaded };
+      })
+    : body.input;
+  return changed ? { ...body, tools, input } : body;
+}
+
 /**
  * Accepts `{"message": string}`, optionally inside a code fence. A short message that only says
  * the payload could not be recovered is a refusal, never a task; long genuine messages may
@@ -155,6 +193,8 @@ export class CompactionBridge {
     signal.throwIfAborted();
     const file = Bun.file(join(this.dir, `${key}.cap`));
     if (await file.exists()) return this.codec.open(await file.text());
+    const refusedFile = Bun.file(join(this.dir, `${key}.refused`));
+    if (await refusedFile.exists()) throw new UpstreamStatusError(`OpenAI history restoration failed: ${REFUSED_DETAIL}`, 400, { code: 'invalid_prompt' });
 
     // Ciphertext is readable only by the OpenAI account that wrote it: a helper on a work account
     // writes messages its personal-account parent cannot read. Try every GPT account in order.
@@ -201,7 +241,15 @@ export class CompactionBridge {
       });
       signal.throwIfAborted();
       if (!terminal || terminal.type !== 'response.completed' || !isRecord(terminal.response) || terminal.response.status !== 'completed') {
-        throw upstreamStreamFailure(terminal ?? { type: 'error' }, 'history restoration');
+        const failure = upstreamStreamFailure(terminal ?? { type: 'error' }, 'history restoration');
+        log.warn('bridge-upstream-failed', { model, status: failure.status, code: failure.fields.code, type: failure.fields.type });
+        // OpenAI refuses the content itself; it is readable only by this account, so no other model helps.
+        if (isRestorationRefusal(failure)) {
+          await Bun.write(refusedFile, '');
+          throw failure;
+        }
+        lastError = failure;
+        continue;
       }
       if (!text.trim()) continue;
       if (agentItem) {
@@ -228,6 +276,18 @@ export class CompactionBridge {
   }
 }
 
+const REFUSED_DETAIL = 'OpenAI previously refused to restate this content';
+
+/** OpenAI's content check rejected a restatement; repeating the same request gets the same answer. */
+const isRestorationRefusal = (error: unknown): error is UpstreamStatusError =>
+  error instanceof UpstreamStatusError && error.fields.code === 'invalid_prompt';
+
+/** Stands in for a helper message OpenAI will not restate, so the turn goes on without it. */
+function refusedAgentText(item: ResponseInputItem): string {
+  const sender = typeof item.author === 'string' && item.author ? item.author : 'the sending agent';
+  return `[This message from ${sender} was written as OpenAI ciphertext, and OpenAI declined to restate it for this model (invalid_prompt). Its content is unknown. If it matters, ask ${sender} to send it again; resent messages arrive as plain text.]`;
+}
+
 /** Replaces GPT-encrypted subagent messages with readable text for a subscription model. */
 export async function restoreAgentMessages(
   input: ResponseInputItem[],
@@ -244,7 +304,15 @@ export async function restoreAgentMessages(
     for (const part of item.content) {
       if (part?.type === 'encrypted_content' && isOpenAICiphertext(part.encrypted_content)) {
         if (!bridge) throw new BackendError('Encrypted GPT helper task restoration unavailable');
-        content.push({ type: 'input_text', text: await bridge.agentText(item, part.encrypted_content, signal) });
+        let text: string;
+        try {
+          text = await bridge.agentText(item, part.encrypted_content, signal);
+        } catch (error) {
+          if (!isRestorationRefusal(error)) throw error;
+          log.warn('bridge-agent-refused', { author: item.author, recipient: item.recipient });
+          text = refusedAgentText(item);
+        }
+        content.push({ type: 'input_text', text });
       } else {
         content.push(part);
       }

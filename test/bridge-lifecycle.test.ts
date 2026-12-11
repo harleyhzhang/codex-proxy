@@ -1,6 +1,6 @@
 import { expect, test } from 'bun:test';
 import { mkdtemp, readdir, rm } from 'node:fs/promises';
-import { CompactionBridge } from '../src/router/bridge';
+import { CompactionBridge, dropArgumentEncryption, restoreAgentMessages } from '../src/router/bridge';
 import { SummaryCodec } from '../src/router/capsule';
 import { UpstreamStatusError } from '../src/router/upstream';
 import { sha256 } from '../src/json';
@@ -101,4 +101,71 @@ test('a caller quota error is reported when no other account can read the cipher
   const bridge = new CompactionBridge(codec, dir, async body => new Response(body.model === 'gpt-a' ? '{"error":{"code":"usage_limit_reached"}}' : '{}', { status: body.model === 'gpt-a' ? 429 : 400 }), ['gpt-a', 'work-gpt-a']);
   try { await expect(bridge.summary('gAAAA-quota')).rejects.toBeInstanceOf(UpstreamStatusError); }
   finally { await rm(dir, { recursive: true, force: true }); }
+});
+
+const flagged = () => sse([
+  { type: 'response.output_text.delta', delta: '{"message":"partial"}' },
+  { type: 'response.failed', response: { status: 'failed', error: { type: 'invalid_request_error', code: 'invalid_prompt', message: 'Invalid prompt: your prompt was flagged' } } },
+]);
+
+test('a helper message OpenAI refuses to restate becomes a notice, and the refusal is not retried', async () => {
+  const dir = await mkdtemp('/tmp/bridge-refused-'); const seen: string[] = [];
+  const bridge = new CompactionBridge(codec, dir, async body => { seen.push(String(body.model)); return flagged(); }, ['gpt-a', 'work-gpt-a']);
+  const item = { type: 'agent_message', author: '/root/diff_review', recipient: '/root', content: [{ type: 'input_text', text: 'Payload:\n' }, { type: 'encrypted_content', encrypted_content: 'gAAAA-flagged' }] };
+  try {
+    for (let turn = 0; turn < 2; turn++) {
+      const [restored] = await restoreAgentMessages([item], bridge);
+      expect(restored?.content).toEqual([
+        { type: 'input_text', text: 'Payload:\n' },
+        { type: 'input_text', text: expect.stringContaining('ask /root/diff_review to send it again') },
+      ]);
+    }
+    expect(seen).toEqual(['gpt-a']);
+    expect((await readdir(dir)).some(name => name.endsWith('.cap'))).toBe(false);
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
+test('a refused compaction summary still fails the turn', async () => {
+  const dir = await mkdtemp('/tmp/bridge-refused-summary-');
+  const bridge = new CompactionBridge(codec, dir, async () => flagged(), ['gpt-a']);
+  try { await expect(bridge.summary('gAAAA-flagged')).rejects.toMatchObject({ fields: { code: 'invalid_prompt' } }); }
+  finally { await rm(dir, { recursive: true, force: true }); }
+});
+
+test('a failed restoration stream moves on to the next account', async () => {
+  const dir = await mkdtemp('/tmp/bridge-stream-next-'); const seen: string[] = [];
+  const bridge = new CompactionBridge(codec, dir, async body => {
+    seen.push(String(body.model));
+    return body.model === 'gpt-a' ? sse([{ type: 'response.failed', response: { error: { code: 'server_error' } } }]) : success();
+  }, ['gpt-a', 'work-gpt-a']);
+  try { expect(await bridge.summary('gAAAA-next')).toBe('complete summary'); expect(seen).toEqual(['gpt-a', 'work-gpt-a']); }
+  finally { await rm(dir, { recursive: true, force: true }); }
+});
+
+test('transient helper restoration failures still fail the turn', async () => {
+  const dir = await mkdtemp('/tmp/bridge-transient-');
+  const bridge = new CompactionBridge(codec, dir, async () => new Response('{"error":{"code":"usage_limit_reached"}}', { status: 429 }), ['gpt-a']);
+  const item = { type: 'agent_message', content: [{ type: 'encrypted_content', encrypted_content: 'gAAAA-quota' }] };
+  try { await expect(restoreAgentMessages([item], bridge)).rejects.toBeInstanceOf(UpstreamStatusError); }
+  finally { await rm(dir, { recursive: true, force: true }); }
+});
+
+test('GPT requests ask for inter-agent messages as plain text', () => {
+  const message = { type: 'string', description: 'Message text.', encrypted: true };
+  const plain = { type: 'string', description: 'Message text.' };
+  const send = (schema: object) => ({ type: 'function', name: 'send_message', parameters: { type: 'object', properties: { target: { type: 'string' }, message: schema } } });
+  const body = {
+    model: 'gpt-a',
+    tools: [send(message), { type: 'namespace', name: 'collaboration', tools: [send(message)] }, { type: 'web_search' }],
+    input: [
+      { type: 'tool_search_output', tools: [send(message)] },
+      { type: 'message', role: 'user', content: 'hi' },
+    ],
+  };
+  const stripped = dropArgumentEncryption(body);
+  expect(stripped.tools).toEqual([send(plain), { type: 'namespace', name: 'collaboration', tools: [send(plain)] }, { type: 'web_search' }]);
+  expect(stripped.input).toEqual([{ type: 'tool_search_output', tools: [send(plain)] }, { type: 'message', role: 'user', content: 'hi' }]);
+  expect(body.tools[0]).toEqual(send(message));
+  const clean = { model: 'gpt-a', tools: [send(plain)], input: [{ type: 'message', role: 'user', content: 'hi' }] };
+  expect(dropArgumentEncryption(clean)).toBe(clean);
 });
