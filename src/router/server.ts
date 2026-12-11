@@ -235,9 +235,10 @@ export function startRouter(options: RouterOptions) {
   const bridgeRefusals = new Map<string, BridgeRefusal>();
   /** What history remembers for a request whose GPT helper messages were restated for a subscription model. */
   const historyInputs = new WeakMap<ResponsesBody, ResponseInputItem[]>();
-  const remember = (body: ResponsesBody, response: Parameters<typeof history.remember>[1]) => {
-    const input = historyInputs.get(body);
-    history.remember(input ? { ...body, input } : body, response);
+  const remember = (body: ResponsesBody, response: Parameters<typeof history.remember>[1], keep?: (item: ResponseInputItem) => boolean) => {
+    const input = historyInputs.get(body) ?? body.input;
+    const kept = keep && Array.isArray(input) ? input.filter(keep) : input;
+    history.remember(kept === body.input ? body : { ...body, input: kept }, response);
   };
   // The caller's own account first, then each secondary GPT account, which may have written the ciphertext.
   const primaryBridgeModels = options.bridgeModels ?? DEFAULT_BRIDGE_MODELS;
@@ -607,7 +608,7 @@ export function startRouter(options: RouterOptions) {
         }, controller.signal, send, response => {
           // The trigger is maintenance for this request only. An interrupted response must
           // continue from the original conversation, not re-trigger compaction forever.
-          remember({ ...body, input: Array.isArray(body.input) ? body.input.filter(item => item.type !== 'compaction_trigger') : body.input }, response);
+          remember(body, response, item => item.type !== 'compaction_trigger');
         }, options.heartbeatMs);
       } else if (isLocalModel(body.model)) {
         await pendingResponse(body, async (signal, sink) => {
