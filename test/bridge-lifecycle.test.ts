@@ -2,6 +2,7 @@ import { expect, test } from 'bun:test';
 import { mkdtemp, readdir, rm } from 'node:fs/promises';
 import { CompactionBridge, dropArgumentEncryption, restoreAgentMessages } from '../src/router/bridge';
 import { SummaryCodec } from '../src/router/capsule';
+import { requestToPrompt } from '../src/protocol/prompt';
 import { UpstreamStatusError } from '../src/router/upstream';
 import { sha256 } from '../src/json';
 import type { StreamEvent } from '../src/protocol/types';
@@ -118,7 +119,9 @@ test('a helper message OpenAI refuses to restate becomes a notice, and the refus
       expect(restored?.content).toEqual([
         { type: 'input_text', text: 'Payload:\n' },
         { type: 'input_text', text: expect.stringContaining('ask /root/diff_review to send it again') },
+        { type: 'encrypted_content', encrypted_content: 'gAAAA-flagged' },
       ]);
+      expect(requestToPrompt({ model: 'sonnet', input: [restored!] })).not.toContain('gAAAA-flagged');
     }
     expect(seen).toEqual(['gpt-a']);
     expect((await readdir(dir)).some(name => name.endsWith('.cap'))).toBe(false);
@@ -128,7 +131,10 @@ test('a helper message OpenAI refuses to restate becomes a notice, and the refus
 test('a refused compaction summary still fails the turn', async () => {
   const dir = await mkdtemp('/tmp/bridge-refused-summary-');
   const bridge = new CompactionBridge(codec, dir, async () => flagged(), ['gpt-a']);
-  try { await expect(bridge.summary('gAAAA-flagged')).rejects.toMatchObject({ fields: { code: 'invalid_prompt' } }); }
+  try {
+    await expect(bridge.summary('gAAAA-flagged')).rejects.toMatchObject({ fields: { code: 'invalid_prompt' } });
+    expect(await readdir(dir)).toEqual([]);
+  }
   finally { await rm(dir, { recursive: true, force: true }); }
 });
 
@@ -166,6 +172,8 @@ test('GPT requests ask for inter-agent messages as plain text', () => {
   expect(stripped.tools).toEqual([send(plain), { type: 'namespace', name: 'collaboration', tools: [send(plain)] }, { type: 'web_search' }]);
   expect(stripped.input).toEqual([{ type: 'tool_search_output', tools: [send(plain)] }, { type: 'message', role: 'user', content: 'hi' }]);
   expect(body.tools[0]).toEqual(send(message));
+  const data = { type: 'function', name: 'save', parameters: { type: 'object', properties: { opts: { type: 'object', default: { encrypted: true }, properties: { encrypted: { type: 'boolean', const: true } } } } } };
+  expect(dropArgumentEncryption({ model: 'gpt-a', tools: [data] }).tools?.[0]).toBe(data);
   const clean = { model: 'gpt-a', tools: [send(plain)], input: [{ type: 'message', role: 'user', content: 'hi' }] };
   expect(dropArgumentEncryption(clean)).toBe(clean);
 });

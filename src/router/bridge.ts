@@ -74,22 +74,50 @@ export function dropForeignReasoning(body: ResponsesBody): ResponsesBody {
   return input.length === body.input.length ? body : { ...body, input };
 }
 
-/** The value without any boolean `encrypted` keys, or the same value when it has none. */
+const SCHEMA_MAPS = ['properties', 'patternProperties', '$defs', 'definitions'];
+const SCHEMA_LISTS = ['anyOf', 'oneOf', 'allOf', 'prefixItems'];
+
+/** A JSON schema without its `encrypted` annotations, or the same schema when it has none. Values such as `default` and `const` are data and stay untouched. */
 function withoutEncryptedMarkers(schema: unknown): unknown {
-  if (Array.isArray(schema)) {
-    const items = schema.map(withoutEncryptedMarkers);
-    return items.some((item, index) => item !== schema[index]) ? items : schema;
-  }
   if (!isRecord(schema)) return schema;
   let changed = false;
-  const next: Record<string, unknown> = {};
-  for (const [key, value] of Object.entries(schema)) {
-    if (key === 'encrypted' && typeof value === 'boolean') { changed = true; continue; }
-    const mapped = withoutEncryptedMarkers(value);
-    if (mapped !== value) changed = true;
-    next[key] = mapped;
+  const next: Record<string, unknown> = { ...schema };
+  if (typeof schema.encrypted === 'boolean') { delete next.encrypted; changed = true; }
+  for (const key of ['items', 'additionalProperties', 'not']) {
+    const mapped = withoutEncryptedMarkers(schema[key]);
+    if (mapped !== schema[key]) { next[key] = mapped; changed = true; }
+  }
+  for (const key of SCHEMA_LISTS) {
+    const list = schema[key];
+    if (!Array.isArray(list)) continue;
+    const mapped = list.map(withoutEncryptedMarkers);
+    if (mapped.some((entry, index) => entry !== list[index])) { next[key] = mapped; changed = true; }
+  }
+  for (const key of SCHEMA_MAPS) {
+    const map = schema[key];
+    if (!isRecord(map)) continue;
+    let mapChanged = false;
+    const mapped: Record<string, unknown> = {};
+    for (const [name, child] of Object.entries(map)) {
+      mapped[name] = withoutEncryptedMarkers(child);
+      if (mapped[name] !== child) mapChanged = true;
+    }
+    if (mapChanged) { next[key] = mapped; changed = true; }
   }
   return changed ? next : schema;
+}
+
+/** Function tools (also inside namespaces) with plaintext arguments, or the same list when none were marked. */
+function plaintextTools<T>(tools: T): T {
+  if (!Array.isArray(tools)) return tools;
+  const mapped = tools.map((tool: unknown) => {
+    if (!isRecord(tool)) return tool;
+    const parameters = withoutEncryptedMarkers(tool.parameters);
+    const children = plaintextTools(tool.tools);
+    if (parameters === tool.parameters && children === tool.tools) return tool;
+    return { ...tool, ...(parameters !== tool.parameters ? { parameters } : {}), ...(children !== tool.tools ? { tools: children } : {}) };
+  });
+  return (mapped.some((tool, index) => tool !== tools[index]) ? mapped : tools) as T;
 }
 
 /**
@@ -98,12 +126,12 @@ function withoutEncryptedMarkers(schema: unknown): unknown {
  * GPT to restate it, and OpenAI refuses some restatements outright. GPT writes them as text instead.
  */
 export function dropArgumentEncryption(body: ResponsesBody): ResponsesBody {
-  const tools = withoutEncryptedMarkers(body.tools) as ResponsesBody['tools'];
+  const tools = plaintextTools(body.tools);
   let changed = tools !== body.tools;
   const input = Array.isArray(body.input)
     ? body.input.map((item) => {
         if (item?.type !== 'tool_search_output' && item?.type !== 'additional_tools') return item;
-        const loaded = withoutEncryptedMarkers(item.tools) as ResponseInputItem['tools'];
+        const loaded = plaintextTools(item.tools);
         if (loaded === item.tools) return item;
         changed = true;
         return { ...item, tools: loaded };
@@ -245,7 +273,8 @@ export class CompactionBridge {
         log.warn('bridge-upstream-failed', { model, status: failure.status, code: failure.fields.code, type: failure.fields.type });
         // OpenAI refuses the content itself; it is readable only by this account, so no other model helps.
         if (isRestorationRefusal(failure)) {
-          await Bun.write(refusedFile, '');
+          // A helper message degrades to a notice, so remember it; a compaction keeps failing and may be retried later.
+          if (agentItem) await Bun.write(refusedFile, '');
           throw failure;
         }
         lastError = failure;
@@ -304,15 +333,14 @@ export async function restoreAgentMessages(
     for (const part of item.content) {
       if (part?.type === 'encrypted_content' && isOpenAICiphertext(part.encrypted_content)) {
         if (!bridge) throw new BackendError('Encrypted GPT helper task restoration unavailable');
-        let text: string;
         try {
-          text = await bridge.agentText(item, part.encrypted_content, signal);
+          content.push({ type: 'input_text', text: await bridge.agentText(item, part.encrypted_content, signal) });
         } catch (error) {
           if (!isRestorationRefusal(error)) throw error;
           log.warn('bridge-agent-refused', { author: item.author, recipient: item.recipient });
-          text = refusedAgentText(item);
+          // The ciphertext stays (prompts show it as unreadable) so a later GPT turn on this history can still read it.
+          content.push({ type: 'input_text', text: refusedAgentText(item) }, part);
         }
-        content.push({ type: 'input_text', text });
       } else {
         content.push(part);
       }
