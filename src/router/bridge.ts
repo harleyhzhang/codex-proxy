@@ -268,7 +268,9 @@ export class CompactionBridge {
       } catch (error) {
         signal.throwIfAborted();
         log.warn('bridge-upstream-error', { model, error: error instanceof Error ? error.name : 'unknown' });
-        note(error);
+        const transport = transportError(error);
+        if (transport) dropped ??= transport;
+        else note(error);
         continue;
       }
       lastStatus = response.status;
@@ -331,7 +333,6 @@ export class CompactionBridge {
       }
       throw refusal;
     }
-    if (lastError instanceof UpstreamStatusError) throw lastError;
     if (agentItem) {
       throw new BackendError(
         `Encrypted GPT helper task could not be restored (HTTP ${lastStatus}); no task was sent to the subscription model`,

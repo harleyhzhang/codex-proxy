@@ -257,3 +257,13 @@ test('a dropped caller stream outranks a later refusal, and nothing is remembere
     expect(refusals.size).toBe(0);
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
+
+test('a caller connection outage outranks a later refusal, and nothing is remembered', async () => {
+  const dir = await mkdtemp('/tmp/bridge-outage-refusal-'); const refusals = new Map();
+  const bridge = new CompactionBridge(codec, dir, async body => { if (body.model === 'gpt-a') throw new TypeError('fetch failed', { cause: Object.assign(new Error('refused'), { code: 'ECONNREFUSED' }) }); return flagged(); }, ['gpt-a', 'work-gpt-a'], { scope: '', jobs: new Map(), refusals });
+  const item = { type: 'agent_message', author: '/root/a', recipient: '/root', content: [{ type: 'encrypted_content', encrypted_content: 'gAAAA-outage-refusal' }] };
+  try {
+    await expect(restoreAgentMessages([item], bridge)).rejects.toMatchObject({ name: 'ProxyTransportError' });
+    expect(refusals.size).toBe(0);
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
