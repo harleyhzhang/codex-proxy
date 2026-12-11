@@ -183,6 +183,8 @@ test('GPT requests ask for inter-agent messages as plain text', () => {
   expect(dropArgumentEncryption({ model: 'gpt-a', tools: [data] }).tools?.[0]).toBe(data);
   const secret = { type: 'function', name: 'store_credentials', parameters: { type: 'object', properties: { secret: { type: 'string', encrypted: true } } } };
   expect(dropArgumentEncryption({ model: 'gpt-a', tools: [secret, { type: 'namespace', name: 'vault', tools: [secret] }] }).tools).toEqual([secret, { type: 'namespace', name: 'vault', tools: [secret] }]);
+  const foreign = { type: 'namespace', name: 'external_messaging', tools: [send(message)] };
+  expect(dropArgumentEncryption({ model: 'gpt-a', tools: [foreign] }).tools?.[0]).toBe(foreign);
   const clean = { model: 'gpt-a', tools: [send(plain)], input: [{ type: 'message', role: 'user', content: 'hi' }] };
   expect(dropArgumentEncryption(clean)).toBe(clean);
 });
@@ -234,5 +236,24 @@ test('a stream that drops mid-read moves on to the next account and keeps the ca
   try {
     expect(await bridge.summary('gAAAA-drop')).toBe('complete summary');
     expect(seen).toEqual(['gpt-a', 'work-gpt-a', 'work-gpt-b']);
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
+const unterminated = () => new Response('data: {"type":"response.output_text.delta","delta":"x"}\n\n');
+
+test('a lone dropped restoration stream stays a retryable transport failure', async () => {
+  const dir = await mkdtemp('/tmp/bridge-lone-drop-');
+  const bridge = new CompactionBridge(codec, dir, async () => unterminated(), ['gpt-a']);
+  try { await expect(bridge.summary('gAAAA-lone')).rejects.toMatchObject({ name: 'ProxyTransportError' }); }
+  finally { await rm(dir, { recursive: true, force: true }); }
+});
+
+test('a dropped caller stream outranks a later refusal, and nothing is remembered', async () => {
+  const dir = await mkdtemp('/tmp/bridge-drop-refusal-'); const refusals = new Map();
+  const bridge = new CompactionBridge(codec, dir, async body => body.model === 'gpt-a' ? unterminated() : flagged(), ['gpt-a', 'work-gpt-a'], { scope: '', jobs: new Map(), refusals });
+  const item = { type: 'agent_message', author: '/root/a', recipient: '/root', content: [{ type: 'encrypted_content', encrypted_content: 'gAAAA-drop-refusal' }] };
+  try {
+    await expect(restoreAgentMessages([item], bridge)).rejects.toMatchObject({ name: 'ProxyTransportError' });
+    expect(refusals.size).toBe(0);
   } finally { await rm(dir, { recursive: true, force: true }); }
 });

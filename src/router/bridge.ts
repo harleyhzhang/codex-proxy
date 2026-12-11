@@ -8,7 +8,7 @@ import { isRecord, sha256 } from '../json';
 import { log } from '../log';
 import { sseEvents } from '../protocol/stream';
 import type { ResponseContentPart, ResponseInputItem, ResponsesBody, StreamEvent } from '../protocol/types';
-import { abortable } from '../transport';
+import { abortable, transportError } from '../transport';
 import { isSafetyRefusal, upstreamFailure, upstreamStreamFailure, UpstreamStatusError } from './upstream';
 import type { SummaryCodec } from './capsule';
 
@@ -117,10 +117,12 @@ function plaintextTools<T>(tools: T, inAgentNamespace = false): T {
   const mapped = tools.map((tool: unknown) => {
     if (!isRecord(tool)) return tool;
     if (tool.type === 'namespace') {
-      const children = plaintextTools(tool.tools, tool.name === AGENT_TOOL_NAMESPACE);
+      if (tool.name !== AGENT_TOOL_NAMESPACE) return tool;
+      const children = plaintextTools(tool.tools, true);
       return children === tool.tools ? tool : { ...tool, tools: children };
     }
-    const agentTool = inAgentNamespace || (typeof tool.name === 'string' && AGENT_TOOL_NAMES.has(tool.name));
+    // Bare names only at the top level; another namespace's send_message is somebody else's tool.
+    const agentTool = typeof tool.name === 'string' && AGENT_TOOL_NAMES.has(tool.name) && (inAgentNamespace || tool.namespace === undefined || tool.namespace === AGENT_TOOL_NAMESPACE);
     if (!agentTool) return tool;
     const parameters = withoutEncryptedMarkers(tool.parameters);
     return parameters === tool.parameters ? tool : { ...tool, parameters };
@@ -241,6 +243,8 @@ export class CompactionBridge {
     let lastStatus = 0;
     let lastError: unknown;
     let refusal: UpstreamStatusError | undefined;
+    // A stream that broke mid-read is transient: retrying the turn may succeed, so it outranks a refusal.
+    let dropped: Error | undefined;
     // The first classified status (the caller's own account goes first) outranks later accounts' failures.
     const note = (error: unknown) => { if (!(lastError instanceof UpstreamStatusError)) lastError = error; };
     for (const model of this.models) {
@@ -288,7 +292,7 @@ export class CompactionBridge {
       } catch (error) {
         signal.throwIfAborted();
         log.warn('bridge-upstream-error', { model, error: error instanceof Error ? error.name : 'unknown' });
-        note(error);
+        dropped ??= transportError(error) ?? (error instanceof Error ? error : new Error('stream failed'));
         continue;
       }
       signal.throwIfAborted();
@@ -315,7 +319,9 @@ export class CompactionBridge {
     }
 
     // The caller's own quota, auth or server error outranks a refusal: its account never got to try.
-    if (refusal && !(lastError instanceof UpstreamStatusError)) {
+    if (lastError instanceof UpstreamStatusError) throw lastError;
+    if (dropped) throw dropped;
+    if (refusal) {
       // Every account was tried. Asking again soon gets the same answer, so remember it briefly (memory only, per credential scope).
       if (refusals) {
         const now = Date.now();
