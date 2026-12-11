@@ -231,8 +231,10 @@ export class CompactionBridge {
     const file = Bun.file(join(this.dir, `${key}.cap`));
     if (await file.exists()) return this.codec.open(await file.text());
     const refusalKey = `${this.flights.scope}:${key}`;
-    const remembered = this.flights.refusals?.get(refusalKey);
+    const refusals = this.flights.refusals;
+    const remembered = refusals?.get(refusalKey);
     if (remembered && remembered.until > Date.now()) throw remembered.error;
+    if (remembered) refusals?.delete(refusalKey);
 
     // Ciphertext is readable only by the OpenAI account that wrote it: a helper on a work account
     // writes messages its personal-account parent cannot read. Try every GPT account in order.
@@ -305,9 +307,15 @@ export class CompactionBridge {
       return text;
     }
 
-    if (refusal) {
+    // The caller's own quota, auth or server error outranks a refusal: its account never got to try.
+    if (refusal && !(lastError instanceof UpstreamStatusError)) {
       // Every account was tried. Asking again soon gets the same answer, so remember it briefly (memory only, per credential scope).
-      this.flights.refusals?.set(refusalKey, { error: refusal, until: Date.now() + REFUSAL_TTL_MS });
+      if (refusals) {
+        const now = Date.now();
+        for (const [key, entry] of refusals) if (entry.until <= now) refusals.delete(key);
+        if (refusals.size >= MAX_REMEMBERED_REFUSALS) refusals.delete(refusals.keys().next().value!);
+        refusals.set(refusalKey, { error: refusal, until: now + REFUSAL_TTL_MS });
+      }
       throw refusal;
     }
     if (lastError instanceof UpstreamStatusError) throw lastError;
@@ -321,6 +329,7 @@ export class CompactionBridge {
 }
 
 const REFUSAL_TTL_MS = 60 * 60_000;
+const MAX_REMEMBERED_REFUSALS = 1_000;
 
 /** OpenAI's content checks rejected the restatement itself, not the account, network or request shape. */
 const isRestorationRefusal = (error: unknown): error is UpstreamStatusError =>

@@ -212,3 +212,13 @@ test('a streamed quota error from the caller is not replaced by a later account 
   try { await expect(bridge.summary('gAAAA-quota-stream')).rejects.toMatchObject({ status: 429, fields: { code: 'usage_limit_reached', resets_at: 42 } }); }
   finally { await rm(dir, { recursive: true, force: true }); }
 });
+
+test('the caller account quota error outranks a later account refusal and nothing is remembered', async () => {
+  const dir = await mkdtemp('/tmp/bridge-quota-refusal-'); const refusals = new Map(); let calls = 0;
+  const bridge = new CompactionBridge(codec, dir, async body => { calls++; return body.model === 'gpt-a' ? new Response('{"error":{"code":"usage_limit_reached"}}', { status: 429 }) : flagged(); }, ['gpt-a', 'work-gpt-a'], { scope: '', jobs: new Map(), refusals });
+  const item = { type: 'agent_message', author: '/root/a', recipient: '/root', content: [{ type: 'encrypted_content', encrypted_content: 'gAAAA-quota-refusal' }] };
+  try {
+    await expect(restoreAgentMessages([item], bridge)).rejects.toMatchObject({ status: 429 });
+    expect(refusals.size).toBe(0);
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
