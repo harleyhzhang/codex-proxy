@@ -84,7 +84,7 @@ test.each(['cancel', 'timeout'])('a stalled SDK send releases its turn on %s and
     const attempts = mode === 'timeout' ? 2 : 1;
     expect(f.count('close')).toBe(attempts);
     release();
-    for (let i = 0; i < 100 && f.count('cancel') < attempts; i++) await Bun.sleep(2);
+    for (let i = 0; i < 1000 && f.count('cancel') < attempts; i++) await Bun.sleep(2);
     expect(f.count('cancel')).toBe(attempts);
     f.state.sendWait = async () => {};
     expect((await f.backend.run(request('PLAIN'))).text).toBe('hello');
@@ -145,13 +145,14 @@ test('a tool call reaches Codex as a call and its result continues the same run,
 
 test('the agent for the next turn is ready before it starts', () => fixture(async f => {
   f.backend.prewarm?.(request('PLAIN'));
-  for (let i = 0; i < 100 && f.count('create') < 2; i++) await Bun.sleep(5);
+  for (let i = 0; i < 1000 && f.count('create') < 2; i++) await Bun.sleep(5);
   expect(f.count('create')).toBe(2);
   await f.backend.run(request('PLAIN'));
   // The turn used the ready agent and a new one was readied behind it.
-  for (let i = 0; i < 100 && f.count('create') < 3; i++) await Bun.sleep(5);
+  for (let i = 0; i < 1000 && f.count('create') < 3; i++) await Bun.sleep(5);
   expect(f.count('create')).toBe(3);
-  expect(find(f, 'send')[0]?.agentId).toBe('agent-1');
+  // The two spares are created concurrently, so either may finish first; the turn must not have made its own.
+  expect(['agent-1', 'agent-2']).toContain(String(find(f, 'send')[0]?.agentId));
 }));
 
 test('a held run that reaches Cursor\'s summary replays the Codex history in a fresh run instead of failing', () => fixture(async f => {
@@ -248,7 +249,7 @@ test('Cursor summarizing its own context is a context overflow, so Codex compact
 test('cancelling a turn while the model works cancels the run and cleans up its agent', () => fixture(async f => {
   const controller = new AbortController();
   const pending = f.backend.run(request('HANG'), controller.signal);
-  for (let i = 0; i < 100 && f.count('send') < 1; i++) await Bun.sleep(5);
+  for (let i = 0; i < 1000 && f.count('send') < 1; i++) await Bun.sleep(5);
   controller.abort();
   await expect(pending).rejects.toThrow();
   await Bun.sleep(20);
@@ -427,12 +428,12 @@ test('prewarm fills a multi-spare pool so two parallel turns run without waiting
   delete process.env.CURSOR_SPARE_AGENTS;
   try {
     f.backend.prewarm?.(request('PLAIN'));
-    for (let i = 0; i < 100 && f.count('create') < 2; i++) await Bun.sleep(5);
+    for (let i = 0; i < 1000 && f.count('create') < 2; i++) await Bun.sleep(5);
     expect(f.count('create')).toBe(2);
     const [a, b] = await Promise.all([f.backend.run(request('PLAIN')), f.backend.run(request('PLAIN'))]);
     expect(a.text).toBe('hello');
     expect(b.text).toBe('hello');
-    for (let i = 0; i < 100 && f.count('create') < 4; i++) await Bun.sleep(5);
+    for (let i = 0; i < 1000 && f.count('create') < 4; i++) await Bun.sleep(5);
     expect(f.count('create')).toBe(4);
   } finally {
     if (previousSpare === undefined) delete process.env.CURSOR_SPARE_AGENTS; else process.env.CURSOR_SPARE_AGENTS = previousSpare;

@@ -18,12 +18,12 @@ import { pendingEnvelope, pendingRelay, pendingResponse, pendingStream, startHea
 import { decodeBody, MAX_BODY_BYTES, sseEvents } from '../protocol/stream';
 import { forcedHostedToolType, hostedToolTypes, validateControls, requestTools, toolDescriptors } from '../protocol/prompt';
 import { assertToolDescriptions } from '../protocol/native-tools';
-import { EMPTY_OUTPUT, type OutputItem, type ResponseObject, type ResponsesBody, type StreamEvent, type ToolCall } from '../protocol/types';
+import { EMPTY_OUTPUT, type OutputItem, type ResponseInputItem, type ResponseObject, type ResponsesBody, type StreamEvent, type ToolCall } from '../protocol/types';
 import { abortable, failureStream, transportError, transportFailureEvent } from '../transport';
 import { upstreamAdmission } from './admission';
 import { NativeAuth } from './auth';
 import { AccountUpstream, accountModel, standardPrimaryFetch, type AccountOptions } from './account-upstream';
-import { CompactionBridge, DEFAULT_BRIDGE_MODELS, dropForeignReasoning, normalizeAgentPayloads, normalizeToolSearchIds, restoreAgentMessages, type BridgeFlight } from './bridge';
+import { CompactionBridge, DEFAULT_BRIDGE_MODELS, dropArgumentEncryption, dropForeignReasoning, normalizeAgentPayloads, normalizeToolSearchIds, restoreAgentMessages, type BridgeFlight, type BridgeRefusal } from './bridge';
 import { compactRequest, fallbackSummary, portableSummary, SummaryCodec } from './capsule';
 import { HistoryCache, HistoryMiss } from './history';
 import { CompletedItems, completionObserver, observeResponse } from './response-history';
@@ -232,6 +232,14 @@ export function startRouter(options: RouterOptions) {
   }
 
   const bridgeFlights = new Map<string, BridgeFlight>();
+  const bridgeRefusals = new Map<string, BridgeRefusal>();
+  /** What history remembers for a request whose GPT helper messages were restated for a subscription model. */
+  const historyInputs = new WeakMap<ResponsesBody, ResponseInputItem[]>();
+  const remember = (body: ResponsesBody, response: Parameters<typeof history.remember>[1], keep?: (item: ResponseInputItem) => boolean) => {
+    const input = historyInputs.get(body) ?? body.input;
+    const kept = keep && Array.isArray(input) ? input.filter(keep) : input;
+    history.remember(kept === body.input ? body : { ...body, input: kept }, response);
+  };
   // The caller's own account first, then each secondary GPT account, which may have written the ciphertext.
   const primaryBridgeModels = options.bridgeModels ?? DEFAULT_BRIDGE_MODELS;
   const bridgeModels = [
@@ -247,7 +255,7 @@ export function startRouter(options: RouterOptions) {
     const scope = sha256(JSON.stringify(Array.from(forwarded.entries()).sort(([a], [b]) => a.localeCompare(b))));
     const call = (body: ResponsesBody, signal?: AbortSignal) =>
       postJson(upstreamFetch, '/responses', forwarded, body, signal ? AbortSignal.any([signal, AbortSignal.timeout(BRIDGE_TIMEOUT_MS)]) : AbortSignal.timeout(BRIDGE_TIMEOUT_MS));
-    return new CompactionBridge(codec, join(stateDir, 'bridged'), call, bridgeModels, { scope, jobs: bridgeFlights });
+    return new CompactionBridge(codec, join(stateDir, 'bridged'), call, bridgeModels, { scope, jobs: bridgeFlights, refusals: bridgeRefusals });
   };
 
   /** Validates routing, expands history and makes GPT-only content readable for the target model. */
@@ -268,15 +276,21 @@ export function startRouter(options: RouterOptions) {
       assertToolDescriptions(toolDescriptors(requestTools(expanded)));
       backend.assertRequestControls?.(expanded);
     }
-    if (!isLocalModel(body.model)) expanded = dropForeignReasoning(expanded);
+    if (!isLocalModel(body.model)) expanded = dropArgumentEncryption(dropForeignReasoning(expanded));
     if (!codec || body.generate === false) return expanded;
 
     const local = isLocalModel(body.model);
     const bridge = bridgeFor(headers);
+    const originals = new Map<ResponseInputItem, ResponseInputItem>();
     if (local && Array.isArray(expanded.input)) {
-      expanded = { ...expanded, input: await restoreAgentMessages(expanded.input, bridge, signal) };
+      const restored = await restoreAgentMessages(expanded.input, bridge, signal);
+      restored.forEach((item, index) => { const original = (expanded.input as ResponseInputItem[])[index]; if (original && item !== original) originals.set(item, original); });
+      expanded = { ...expanded, input: restored };
     }
-    return codec.unwrap(expanded, local, bridge && ((encrypted) => bridge.summary(encrypted, signal)));
+    const unwrapped = await codec.unwrap(expanded, local, bridge && ((encrypted) => bridge.summary(encrypted, signal)));
+    // History keeps GPT's original ciphertext: a later GPT turn can read it, and a later restoration may succeed.
+    if (originals.size && Array.isArray(unwrapped.input)) historyInputs.set(unwrapped, unwrapped.input.map(item => originals.get(item) ?? item));
+    return unwrapped;
   }
 
   async function normalize(raw: JsonRecord, headers: Headers, signal: AbortSignal): Promise<ResponsesBody> {
@@ -418,12 +432,12 @@ export function startRouter(options: RouterOptions) {
       streaming = raw.stream === true;
       const body = await normalize(raw, req.headers, req.signal);
       if (isCompaction(body)) {
-        const pendingCompaction = () => pendingStream(body, signal => compact(body, req.headers, signal, () => {}), req.signal, pendingFailure, response => history.remember(body, response), options.heartbeatMs);
+        const pendingCompaction = () => pendingStream(body, signal => compact(body, req.headers, signal, () => {}), req.signal, pendingFailure, response => remember(body, response), options.heartbeatMs);
         if (body.stream && isLocalModel(body.model)) return pendingCompaction();
         if (body.stream) {
           // GPT compaction keeps OpenAI's real status on the first attempt; only an outage before any
           // answer switches the same request to the pending stream, where it waits for the network.
-          try { const response = await compact(body, req.headers, req.signal); history.remember(body, response); return streamResponse(response); }
+          try { const response = await compact(body, req.headers, req.signal); remember(body, response); return streamResponse(response); }
           catch (error) {
             if (!transportError(error)?.reconnectable || req.signal.aborted) throw error;
             log.warn('upstream-offline', { path: 'compact' });
@@ -431,15 +445,15 @@ export function startRouter(options: RouterOptions) {
           }
         }
         const response = await compact(body, req.headers, req.signal);
-        history.remember(body, response);
+        remember(body, response);
         return Response.json(response);
       }
       if (isLocalModel(body.model)) {
         if (path !== '/v1/responses') return invalidRequest('Use Codex local compaction for subscription models');
-        if (body.stream) return pendingStream(body, (signal, sink) => runLocal(body, signal, { sink }), req.signal, pendingFailure, response => { if (body.generate !== false) history.remember(body, response); }, options.heartbeatMs);
+        if (body.stream) return pendingStream(body, (signal, sink) => runLocal(body, signal, { sink }), req.signal, pendingFailure, response => { if (body.generate !== false) remember(body, response); }, options.heartbeatMs);
         // Plain JSON has no channel for progress frames, so it fails like a native request would.
         const response = await runLocal(body, req.signal, { reconnect: false });
-        if (body.generate !== false) history.remember(body, response);
+        if (body.generate !== false) remember(body, response);
         return Response.json(response);
       }
       const headers = jsonHeaders(req.headers, { eventStream: false });
@@ -451,13 +465,13 @@ export function startRouter(options: RouterOptions) {
           // Time upstream silence from dispatch, excluding the local admission queue.
           const pendingIdle = idleDeadline(signal, timeoutMs);
           return watchBody(connectUpstream(upstreamFetch, upstreamPath, headers, body, pendingIdle, signal), pendingIdle);
-        }).then(response => observeResponse(response, response => history.remember(body, response))), req.signal, pendingFailure, async response => {
+        }).then(response => observeResponse(response, response => remember(body, response))), req.signal, pendingFailure, async response => {
           const { detail, fields } = await upstreamFailure(response);
           return upstreamFailedEvent(response.status, `OpenAI returned HTTP ${response.status}${detail ? `: ${detail}` : ''}`, fields);
         }, options.heartbeatMs);
       }
       try {
-        return relay(observeResponse(await runAccount(body, idle.signal, () => watchBody(postJson(upstreamFetch, upstreamPath, headers, body, idle.signal, idle.touch), idle)), response => history.remember(body, response)));
+        return relay(observeResponse(await runAccount(body, idle.signal, () => watchBody(postJson(upstreamFetch, upstreamPath, headers, body, idle.signal, idle.touch), idle)), response => remember(body, response)));
       } catch (error) {
         // Offline before any upstream byte: keep this request pending with progress frames instead of
         // spending one of Codex's five stream reconnects on every outage retry. The first attempt
@@ -467,7 +481,7 @@ export function startRouter(options: RouterOptions) {
         log.warn('upstream-offline', { path: upstreamPath });
         return pendingRelay(body, (signal) => {
           const pendingIdle = idleDeadline(signal, timeoutMs);
-          return runAccount(body, signal, () => watchBody(connectUpstream(upstreamFetch, upstreamPath, headers, body, pendingIdle, signal), pendingIdle)).then(response => observeResponse(response, response => history.remember(body, response)));
+          return runAccount(body, signal, () => watchBody(connectUpstream(upstreamFetch, upstreamPath, headers, body, pendingIdle, signal), pendingIdle)).then(response => observeResponse(response, response => remember(body, response)));
         }, req.signal, pendingFailure, async (response) => {
           const { detail, fields } = await upstreamFailure(response);
           log.warn('upstream', { status: response.status, detail_chars: detail.length });
@@ -581,7 +595,7 @@ export function startRouter(options: RouterOptions) {
         if (isLocalModel(body.model)) prewarmLocal(body);
         // Codex continues from a warmup's response id, so warmups are remembered too.
         const warm = responseObject(body, EMPTY_OUTPUT);
-        history.remember(body, warm);
+        remember(body, warm);
         await sseEvents(streamResponse(warm), send);
       } else if (isCompaction(body)) {
         await pendingResponse(body, async signal => {
@@ -594,7 +608,7 @@ export function startRouter(options: RouterOptions) {
         }, controller.signal, send, response => {
           // The trigger is maintenance for this request only. An interrupted response must
           // continue from the original conversation, not re-trigger compaction forever.
-          history.remember({ ...body, input: Array.isArray(body.input) ? body.input.filter(item => item.type !== 'compaction_trigger') : body.input }, response);
+          remember(body, response, item => item.type !== 'compaction_trigger');
         }, options.heartbeatMs);
       } else if (isLocalModel(body.model)) {
         await pendingResponse(body, async (signal, sink) => {
@@ -604,7 +618,7 @@ export function startRouter(options: RouterOptions) {
             if (!interrupt.signal.aborted || signal.aborted) throw error;
             return interruptedResponse(responseObject(body, EMPTY_OUTPUT), []);
           }
-        }, controller.signal, send, response => history.remember(body, response), options.heartbeatMs);
+        }, controller.signal, send, response => remember(body, response), options.heartbeatMs);
       } else {
         await relayUpstreamStream(body, ws.data.headers, controller.signal, interrupt.signal, (event) => live() && send(event), send, fetchUpstream);
       }
@@ -675,7 +689,7 @@ export function startRouter(options: RouterOptions) {
     } catch (error) {
       if (!queued || !interrupt.aborted || signal.aborted) throw error;
       const stopped = interruptedResponse(queued, []);
-      history.remember(body, stopped);
+      remember(body, stopped);
       forward({ type: 'response.incomplete', response: stopped });
       return;
     } finally { stop?.(); }
@@ -690,7 +704,7 @@ export function startRouter(options: RouterOptions) {
       return;
     }
     const items = new CompletedItems();
-    const rememberCompletion = completionObserver(response => history.remember(body, response));
+    const rememberCompletion = completionObserver(response => remember(body, response));
     const open = new Map<unknown, unknown>();
     let created: ResponseObject | undefined = queued;
     try {
@@ -711,7 +725,7 @@ export function startRouter(options: RouterOptions) {
       idle.done();
       for (const [item_id, output_index] of open) forward({ type: 'response.output_item.interrupted', response_id: created.id, item_id, output_index });
       const stopped = interruptedResponse(created, items.snapshot());
-      history.remember(body, stopped);
+      remember(body, stopped);
       forward({ type: 'response.incomplete', response: stopped });
     }
   }

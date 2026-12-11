@@ -131,6 +131,26 @@ describe.each(LOCAL.map(({backend,model})=>[model,backend] as const))('%s',(mode
   });
 });
 
+test('a refused GPT helper report reaches the subscription model as a notice; history keeps the ciphertext for GPT',async()=>{
+  const backend=backendFor('claude-opus-5-5')!;const model='claude-opus-5-5';
+  const report={type:'agent_message',author:'/root/review',recipient:'/root',content:[{type:'encrypted_content',encrypted_content:'gAAAA-flagged-report'}]};
+  let seen:any;
+  await withRun(backend,async request=>{seen=request;return {...output,text:'ok'};},async()=>{
+    const app=await server(body=>body.tools?.length===0
+      ?sse({type:'response.failed',response:{status:'failed',error:{code:'invalid_prompt',message:'Invalid prompt: your prompt was flagged as potentially violating our usage policy.'}}})
+      :sse({type:'response.completed',response:{id:'gpt-2',status:'completed',output:[]}}),true);
+    try{
+      const first=await app.post({model,input:[report]});expect(first.status).toBe(200);
+      const text=JSON.stringify(seen.input);expect(text).toContain('declined to restate');expect(text).not.toContain('gAAAA');
+      const id=(await first.json()).id;
+      await (await app.post({model:'gpt-6.1-sol',previous_response_id:id,input:[{role:'user',content:'go on'}]})).text();
+      const gpt=app.calls.at(-1);
+      expect(JSON.stringify(gpt.input)).toContain('gAAAA-flagged-report');
+      expect(JSON.stringify(gpt.input)).not.toContain('declined to restate');
+    }finally{await app.close();}
+  });
+});
+
 describe('every model pair, including GPT',()=>{
   const pairs=EVERY_MODEL.flatMap(from=>EVERY_MODEL.map(to=>[from,to] as const));
   test.each(pairs)('%s -> %s keeps tool call identity across a switch',(from,to)=>{
