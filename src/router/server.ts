@@ -23,7 +23,7 @@ import { abortable, failureStream, transportError, transportFailureEvent } from 
 import { upstreamAdmission } from './admission';
 import { NativeAuth } from './auth';
 import { AccountUpstream, accountModel, standardPrimaryFetch, type AccountOptions } from './account-upstream';
-import { CompactionBridge, DEFAULT_BRIDGE_MODELS, dropArgumentEncryption, dropForeignReasoning, normalizeAgentPayloads, normalizeToolSearchIds, restoreAgentMessages, type BridgeFlight, type BridgeRefusal } from './bridge';
+import { CompactionBridge, DEFAULT_BRIDGE_MODELS, dropForeignReasoning, normalizeAgentPayloads, normalizeToolSearchIds, restoreAgentMessages, type BridgeFlight, type BridgeRefusal } from './bridge';
 import { compactRequest, fallbackSummary, portableSummary, SummaryCodec } from './capsule';
 import { HistoryCache, HistoryMiss } from './history';
 import { CompletedItems, completionObserver, observeResponse } from './response-history';
@@ -276,7 +276,8 @@ export function startRouter(options: RouterOptions) {
       assertToolDescriptions(toolDescriptors(requestTools(expanded)));
       backend.assertRequestControls?.(expanded);
     }
-    if (!isLocalModel(body.model)) expanded = dropArgumentEncryption(dropForeignReasoning(expanded));
+    // Codex's tool schemas reach OpenAI untouched: it rejects a reserved tool (collaboration.*) whose schema differs.
+    if (!isLocalModel(body.model)) expanded = dropForeignReasoning(expanded);
     if (!codec || body.generate === false) return expanded;
 
     const local = isLocalModel(body.model);
