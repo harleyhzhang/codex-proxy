@@ -174,6 +174,8 @@ test('GPT requests ask for inter-agent messages as plain text', () => {
   expect(body.tools[0]).toEqual(send(message));
   const data = { type: 'function', name: 'save', parameters: { type: 'object', properties: { opts: { type: 'object', default: { encrypted: true }, properties: { encrypted: { type: 'boolean', const: true } } } } } };
   expect(dropArgumentEncryption({ model: 'gpt-a', tools: [data] }).tools?.[0]).toBe(data);
+  const secret = { type: 'function', name: 'store_credentials', parameters: { type: 'object', properties: { secret: { type: 'string', encrypted: true } } } };
+  expect(dropArgumentEncryption({ model: 'gpt-a', tools: [secret, { type: 'namespace', name: 'vault', tools: [secret] }] }).tools).toEqual([secret, { type: 'namespace', name: 'vault', tools: [secret] }]);
   const clean = { model: 'gpt-a', tools: [send(plain)], input: [{ type: 'message', role: 'user', content: 'hi' }] };
   expect(dropArgumentEncryption(clean)).toBe(clean);
 });

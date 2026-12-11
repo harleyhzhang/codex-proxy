@@ -107,15 +107,23 @@ function withoutEncryptedMarkers(schema: unknown): unknown {
   return changed ? next : schema;
 }
 
-/** Function tools (also inside namespaces) with plaintext arguments, or the same list when none were marked. */
-function plaintextTools<T>(tools: T): T {
+/** Codex's inter-agent tools: the only ones whose `encrypted` arguments are read by another model. */
+const AGENT_TOOL_NAMESPACE = 'collaboration';
+const AGENT_TOOL_NAMES = new Set(['spawn_agent', 'send_message', 'followup_task', 'send_input']);
+
+/** Inter-agent tools with plaintext arguments, or the same list when none were marked. */
+function plaintextTools<T>(tools: T, inAgentNamespace = false): T {
   if (!Array.isArray(tools)) return tools;
   const mapped = tools.map((tool: unknown) => {
     if (!isRecord(tool)) return tool;
+    if (tool.type === 'namespace') {
+      const children = plaintextTools(tool.tools, tool.name === AGENT_TOOL_NAMESPACE);
+      return children === tool.tools ? tool : { ...tool, tools: children };
+    }
+    const agentTool = inAgentNamespace || (typeof tool.name === 'string' && AGENT_TOOL_NAMES.has(tool.name));
+    if (!agentTool) return tool;
     const parameters = withoutEncryptedMarkers(tool.parameters);
-    const children = plaintextTools(tool.tools);
-    if (parameters === tool.parameters && children === tool.tools) return tool;
-    return { ...tool, ...(parameters !== tool.parameters ? { parameters } : {}), ...(children !== tool.tools ? { tools: children } : {}) };
+    return parameters === tool.parameters ? tool : { ...tool, parameters };
   });
   return (mapped.some((tool, index) => tool !== tools[index]) ? mapped : tools) as T;
 }
