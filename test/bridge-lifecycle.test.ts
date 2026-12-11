@@ -1,6 +1,6 @@
 import { expect, test } from 'bun:test';
 import { mkdtemp, readdir, rm } from 'node:fs/promises';
-import { CompactionBridge, dropArgumentEncryption, restoreAgentMessages } from '../src/router/bridge';
+import { CompactionBridge, restoreAgentMessages } from '../src/router/bridge';
 import { SummaryCodec } from '../src/router/capsule';
 import { UpstreamStatusError } from '../src/router/upstream';
 import { sha256 } from '../src/json';
@@ -161,32 +161,6 @@ test('transient helper restoration failures still fail the turn', async () => {
   const item = { type: 'agent_message', content: [{ type: 'encrypted_content', encrypted_content: 'gAAAA-quota' }] };
   try { await expect(restoreAgentMessages([item], bridge)).rejects.toBeInstanceOf(UpstreamStatusError); }
   finally { await rm(dir, { recursive: true, force: true }); }
-});
-
-test('GPT requests ask for inter-agent messages as plain text', () => {
-  const message = { type: 'string', description: 'Message text.', encrypted: true };
-  const plain = { type: 'string', description: 'Message text.' };
-  const send = (schema: object) => ({ type: 'function', name: 'send_message', parameters: { type: 'object', properties: { target: { type: 'string' }, message: schema } } });
-  const body = {
-    model: 'gpt-a',
-    tools: [send(message), { type: 'namespace', name: 'collaboration', tools: [send(message)] }, { type: 'web_search' }],
-    input: [
-      { type: 'tool_search_output', tools: [send(message)] },
-      { type: 'message', role: 'user', content: 'hi' },
-    ],
-  };
-  const stripped = dropArgumentEncryption(body);
-  expect(stripped.tools).toEqual([send(plain), { type: 'namespace', name: 'collaboration', tools: [send(plain)] }, { type: 'web_search' }]);
-  expect(stripped.input).toEqual([{ type: 'tool_search_output', tools: [send(plain)] }, { type: 'message', role: 'user', content: 'hi' }]);
-  expect(body.tools[0]).toEqual(send(message));
-  const data = { type: 'function', name: 'save', parameters: { type: 'object', properties: { opts: { type: 'object', default: { encrypted: true }, properties: { encrypted: { type: 'boolean', const: true } } } } } };
-  expect(dropArgumentEncryption({ model: 'gpt-a', tools: [data] }).tools?.[0]).toBe(data);
-  const secret = { type: 'function', name: 'store_credentials', parameters: { type: 'object', properties: { secret: { type: 'string', encrypted: true } } } };
-  expect(dropArgumentEncryption({ model: 'gpt-a', tools: [secret, { type: 'namespace', name: 'vault', tools: [secret] }] }).tools).toEqual([secret, { type: 'namespace', name: 'vault', tools: [secret] }]);
-  const foreign = { type: 'namespace', name: 'external_messaging', tools: [send(message)] };
-  expect(dropArgumentEncryption({ model: 'gpt-a', tools: [foreign] }).tools?.[0]).toBe(foreign);
-  const clean = { model: 'gpt-a', tools: [send(plain)], input: [{ type: 'message', role: 'user', content: 'hi' }] };
-  expect(dropArgumentEncryption(clean)).toBe(clean);
 });
 
 test('a refused task going down to a helper still fails closed', async () => {

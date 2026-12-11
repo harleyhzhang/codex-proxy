@@ -269,3 +269,25 @@ test('only a hosted tool the request cannot do without is forced', () => {
   expect(forcedHostedToolType({ tools: [], tool_choice: 'required' })).toBeUndefined();
   expect(forcedHostedToolType({ tool_choice: 'none' })).toBeUndefined();
 });
+
+test('GPT turns and compactions forward Codex inter-agent tool schemas unchanged', async () => {
+  // OpenAI rejects a reserved tool (collaboration.*) whose schema differs from its own, e.g. without `encrypted`.
+  const followup = { type: 'function', name: 'followup_task', strict: false, parameters: { type: 'object', properties: { message: { type: 'string', description: 'Message text.', encrypted: true }, target: { type: 'string' } }, required: ['target', 'message'], additionalProperties: false } };
+  const tools = [{ type: 'namespace', name: 'collaboration', description: 'Agents.', tools: [followup] }];
+  const loaded = { type: 'tool_search_output', call_id: 'ts_1', status: 'completed', execution: 'client', tools: [followup] };
+  const upstreamBodies: ResponsesBody[] = [];
+  const app = await fixtureRouter({ upstreamFetch: async (_url, init) => {
+    const body = JSON.parse(String(init.body)) as ResponsesBody; upstreamBodies.push(body);
+    return streamResponse({ ...responseObject(body, answer('summary')), id: 'resp_' + upstreamBodies.length });
+  } });
+  const send = (path: string, body: ResponsesBody) => fetch(app.url(path), { method: 'POST', headers: AUTH_HEADERS, body: JSON.stringify(body) });
+  try {
+    const turn = await send('/v1/responses', { model: 'gpt-6.1-sol', input: [{ type: 'message', role: 'user', content: 'hi' }, loaded] as never, tools, stream: true });
+    expect(turn.status).toBe(200); await turn.text();
+    const compact = await send('/v1/responses/compact', { model: 'gpt-6.1-sol', input: [{ type: 'message', role: 'user', content: 'hi' }], tools });
+    expect(compact.status).toBe(200); await compact.text();
+    expect(upstreamBodies).toHaveLength(2);
+    for (const body of upstreamBodies) expect(body.tools).toEqual(tools);
+    expect((upstreamBodies[0]!.input as JsonRecord[]).find(item => item.type === 'tool_search_output')?.tools).toEqual([followup]);
+  } finally { await app.close(); }
+});

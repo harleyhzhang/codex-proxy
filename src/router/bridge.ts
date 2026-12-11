@@ -74,82 +74,6 @@ export function dropForeignReasoning(body: ResponsesBody): ResponsesBody {
   return input.length === body.input.length ? body : { ...body, input };
 }
 
-const SCHEMA_MAPS = ['properties', 'patternProperties', '$defs', 'definitions'];
-const SCHEMA_LISTS = ['anyOf', 'oneOf', 'allOf', 'prefixItems'];
-
-/** A JSON schema without its `encrypted` annotations, or the same schema when it has none. Values such as `default` and `const` are data and stay untouched. */
-function withoutEncryptedMarkers(schema: unknown): unknown {
-  if (!isRecord(schema)) return schema;
-  let changed = false;
-  const next: Record<string, unknown> = { ...schema };
-  if (typeof schema.encrypted === 'boolean') { delete next.encrypted; changed = true; }
-  for (const key of ['items', 'additionalProperties', 'not']) {
-    const mapped = withoutEncryptedMarkers(schema[key]);
-    if (mapped !== schema[key]) { next[key] = mapped; changed = true; }
-  }
-  for (const key of SCHEMA_LISTS) {
-    const list = schema[key];
-    if (!Array.isArray(list)) continue;
-    const mapped = list.map(withoutEncryptedMarkers);
-    if (mapped.some((entry, index) => entry !== list[index])) { next[key] = mapped; changed = true; }
-  }
-  for (const key of SCHEMA_MAPS) {
-    const map = schema[key];
-    if (!isRecord(map)) continue;
-    let mapChanged = false;
-    const mapped: Record<string, unknown> = {};
-    for (const [name, child] of Object.entries(map)) {
-      mapped[name] = withoutEncryptedMarkers(child);
-      if (mapped[name] !== child) mapChanged = true;
-    }
-    if (mapChanged) { next[key] = mapped; changed = true; }
-  }
-  return changed ? next : schema;
-}
-
-/** Codex's inter-agent tools: the only ones whose `encrypted` arguments are read by another model. */
-const AGENT_TOOL_NAMESPACE = 'collaboration';
-const AGENT_TOOL_NAMES = new Set(['spawn_agent', 'send_message', 'followup_task', 'send_input']);
-
-/** Inter-agent tools with plaintext arguments, or the same list when none were marked. */
-function plaintextTools<T>(tools: T, inAgentNamespace = false): T {
-  if (!Array.isArray(tools)) return tools;
-  const mapped = tools.map((tool: unknown) => {
-    if (!isRecord(tool)) return tool;
-    if (tool.type === 'namespace') {
-      if (tool.name !== AGENT_TOOL_NAMESPACE) return tool;
-      const children = plaintextTools(tool.tools, true);
-      return children === tool.tools ? tool : { ...tool, tools: children };
-    }
-    // Bare names only at the top level; another namespace's send_message is somebody else's tool.
-    const agentTool = typeof tool.name === 'string' && AGENT_TOOL_NAMES.has(tool.name) && (inAgentNamespace || tool.namespace === undefined || tool.namespace === AGENT_TOOL_NAMESPACE);
-    if (!agentTool) return tool;
-    const parameters = withoutEncryptedMarkers(tool.parameters);
-    return parameters === tool.parameters ? tool : { ...tool, parameters };
-  });
-  return (mapped.some((tool, index) => tool !== tools[index]) ? mapped : tools) as T;
-}
-
-/**
- * Codex marks inter-agent message arguments `encrypted`, so GPT writes them as OpenAI ciphertext.
- * Any agent in the chat may be a subscription model, which can only read that ciphertext by asking
- * GPT to restate it, and OpenAI refuses some restatements outright. GPT writes them as text instead.
- */
-export function dropArgumentEncryption(body: ResponsesBody): ResponsesBody {
-  const tools = plaintextTools(body.tools);
-  let changed = tools !== body.tools;
-  const input = Array.isArray(body.input)
-    ? body.input.map((item) => {
-        if (item?.type !== 'tool_search_output' && item?.type !== 'additional_tools') return item;
-        const loaded = plaintextTools(item.tools);
-        if (loaded === item.tools) return item;
-        changed = true;
-        return { ...item, tools: loaded };
-      })
-    : body.input;
-  return changed ? { ...body, tools, input } : body;
-}
-
 /**
  * Accepts `{"message": string}`, optionally inside a code fence. A short message that only says
  * the payload could not be recovered is a refusal, never a task; long genuine messages may
@@ -356,7 +280,7 @@ const isReportToAncestor = (item: ResponseInputItem): boolean =>
 /** Stands in for a helper message OpenAI will not restate, so the turn goes on without it. */
 function refusedAgentText(item: ResponseInputItem): string {
   const sender = typeof item.author === 'string' && item.author ? item.author : 'the sending agent';
-  return `[This message from ${sender} was written as OpenAI ciphertext, and OpenAI declined to restate it for this model (invalid_prompt). Its content is unknown. If it matters, ask ${sender} to send it again; resent messages arrive as plain text.]`;
+  return `[This message from ${sender} was written as OpenAI ciphertext, and OpenAI declined to restate it for this model (invalid_prompt). Its content is unknown. If it matters, ask ${sender} to send it again, worded differently.]`;
 }
 
 /** Replaces GPT-encrypted subagent messages with readable text for a subscription model. */
