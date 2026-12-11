@@ -2,7 +2,6 @@ import { expect, test } from 'bun:test';
 import { mkdtemp, readdir, rm } from 'node:fs/promises';
 import { CompactionBridge, dropArgumentEncryption, restoreAgentMessages } from '../src/router/bridge';
 import { SummaryCodec } from '../src/router/capsule';
-import { requestToPrompt } from '../src/protocol/prompt';
 import { UpstreamStatusError } from '../src/router/upstream';
 import { sha256 } from '../src/json';
 import type { StreamEvent } from '../src/protocol/types';
@@ -119,22 +118,20 @@ test('a helper message OpenAI refuses to restate becomes a notice, and the refus
       expect(restored?.content).toEqual([
         { type: 'input_text', text: 'Payload:\n' },
         { type: 'input_text', text: expect.stringContaining('ask /root/diff_review to send it again') },
-        { type: 'encrypted_content', encrypted_content: 'gAAAA-flagged' },
       ]);
-      expect(requestToPrompt({ model: 'sonnet', input: [restored!] })).not.toContain('gAAAA-flagged');
     }
-    expect(seen).toEqual(['gpt-a']);
-    expect((await readdir(dir)).some(name => name.endsWith('.cap'))).toBe(false);
+    expect(seen).toEqual(['gpt-a', 'work-gpt-a']);
+    expect(await readdir(dir)).toEqual([]);
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
 
 test('a refusal returned as a plain HTTP 400 is handled the same way', async () => {
   const dir = await mkdtemp('/tmp/bridge-refused-400-'); let calls = 0;
-  const bridge = new CompactionBridge(codec, dir, async () => { calls++; return new Response('{"error":{"type":"invalid_request_error","code":"invalid_prompt","message":"flagged"}}', { status: 400 }); }, ['gpt-a', 'work-gpt-a']);
-  const item = { type: 'agent_message', content: [{ type: 'encrypted_content', encrypted_content: 'gAAAA-400' }] };
+  const bridge = new CompactionBridge(codec, dir, async () => { calls++; return new Response('{"error":{"type":"invalid_request_error","code":"invalid_prompt","message":"Invalid prompt: your prompt was flagged as potentially violating our usage policy."}}', { status: 400 }); }, ['gpt-a', 'work-gpt-a']);
+  const item = { type: 'agent_message', author: '/root/a/b', recipient: '/root', content: [{ type: 'encrypted_content', encrypted_content: 'gAAAA-400' }] };
   try {
     for (let turn = 0; turn < 2; turn++) expect((await restoreAgentMessages([item], bridge))[0]?.content?.[0]).toMatchObject({ text: expect.stringContaining('declined to restate') });
-    expect(calls).toBe(1);
+    expect(calls).toBe(2);
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
 
@@ -188,4 +185,30 @@ test('GPT requests ask for inter-agent messages as plain text', () => {
   expect(dropArgumentEncryption({ model: 'gpt-a', tools: [secret, { type: 'namespace', name: 'vault', tools: [secret] }] }).tools).toEqual([secret, { type: 'namespace', name: 'vault', tools: [secret] }]);
   const clean = { model: 'gpt-a', tools: [send(plain)], input: [{ type: 'message', role: 'user', content: 'hi' }] };
   expect(dropArgumentEncryption(clean)).toBe(clean);
+});
+
+test('a refused task going down to a helper still fails closed', async () => {
+  const dir = await mkdtemp('/tmp/bridge-refused-task-');
+  const bridge = new CompactionBridge(codec, dir, async () => flagged(), ['gpt-a']);
+  const task = { type: 'agent_message', author: '/root', recipient: '/root/helper', content: [{ type: 'encrypted_content', encrypted_content: 'gAAAA-task' }] };
+  try { await expect(restoreAgentMessages([task], bridge)).rejects.toMatchObject({ fields: { code: 'invalid_prompt' } }); }
+  finally { await rm(dir, { recursive: true, force: true }); }
+});
+
+test('a non-policy invalid_prompt is not treated as a content refusal', async () => {
+  const dir = await mkdtemp('/tmp/bridge-invalid-');
+  const bridge = new CompactionBridge(codec, dir, async () => sse([{ type: 'response.failed', response: { error: { code: 'invalid_prompt', message: 'Invalid prompt: malformed item' } } }]), ['gpt-a']);
+  const item = { type: 'agent_message', author: '/root/a', recipient: '/root', content: [{ type: 'encrypted_content', encrypted_content: 'gAAAA-malformed' }] };
+  try { await expect(restoreAgentMessages([item], bridge)).rejects.toBeInstanceOf(UpstreamStatusError); }
+  finally { await rm(dir, { recursive: true, force: true }); }
+});
+
+test('a streamed quota error from the caller is not replaced by a later account failing to connect', async () => {
+  const dir = await mkdtemp('/tmp/bridge-quota-stream-');
+  const bridge = new CompactionBridge(codec, dir, async body => {
+    if (body.model === 'gpt-a') return sse([{ type: 'response.failed', response: { error: { code: 'usage_limit_reached', resets_at: 42 } } }]);
+    throw new Error('catalog row missing');
+  }, ['gpt-a', 'work-gpt-a']);
+  try { await expect(bridge.summary('gAAAA-quota-stream')).rejects.toMatchObject({ status: 429, fields: { code: 'usage_limit_reached', resets_at: 42 } }); }
+  finally { await rm(dir, { recursive: true, force: true }); }
 });

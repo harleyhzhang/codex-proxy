@@ -9,7 +9,7 @@ import { log } from '../log';
 import { sseEvents } from '../protocol/stream';
 import type { ResponseContentPart, ResponseInputItem, ResponsesBody, StreamEvent } from '../protocol/types';
 import { abortable } from '../transport';
-import { upstreamFailure, upstreamStreamFailure, UpstreamStatusError } from './upstream';
+import { isSafetyRefusal, upstreamFailure, upstreamStreamFailure, UpstreamStatusError } from './upstream';
 import type { SummaryCodec } from './capsule';
 
 /** OpenAI ciphertext starts with this Fernet-style prefix. */
@@ -175,6 +175,7 @@ function extractAgentMessage(raw: string): string | { reason: string } {
 }
 
 type UpstreamCall = (body: ResponsesBody, signal?: AbortSignal) => Promise<Response>;
+export type BridgeRefusal = { error: UpstreamStatusError; until: number };
 export type BridgeFlight = { promise: Promise<string>; controller: AbortController; users: number; done: boolean };
 
 /** Reads OpenAI ciphertext through GPT once per payload, caching each result sealed on disk. */
@@ -184,7 +185,7 @@ export class CompactionBridge {
     private readonly dir: string,
     private readonly fetchUpstream: UpstreamCall,
     private readonly models: readonly string[] = DEFAULT_BRIDGE_MODELS,
-    private readonly flights: { scope: string; jobs: Map<string, BridgeFlight> } = { scope: '', jobs: new Map() },
+    private readonly flights: { scope: string; jobs: Map<string, BridgeFlight>; refusals?: Map<string, BridgeRefusal> } = { scope: '', jobs: new Map(), refusals: new Map() },
   ) {
     mkdirSync(dir, { recursive: true, mode: 0o700 });
   }
@@ -229,13 +230,17 @@ export class CompactionBridge {
     signal.throwIfAborted();
     const file = Bun.file(join(this.dir, `${key}.cap`));
     if (await file.exists()) return this.codec.open(await file.text());
-    const refusedFile = Bun.file(join(this.dir, `${key}.refused`));
-    if (await refusedFile.exists()) throw new UpstreamStatusError(`OpenAI history restoration failed: ${REFUSED_DETAIL}`, 400, { code: 'invalid_prompt' });
+    const refusalKey = `${this.flights.scope}:${key}`;
+    const remembered = this.flights.refusals?.get(refusalKey);
+    if (remembered && remembered.until > Date.now()) throw remembered.error;
 
     // Ciphertext is readable only by the OpenAI account that wrote it: a helper on a work account
     // writes messages its personal-account parent cannot read. Try every GPT account in order.
     let lastStatus = 0;
     let lastError: unknown;
+    let refusal: UpstreamStatusError | undefined;
+    // The first classified status (the caller's own account goes first) outranks later accounts' failures.
+    const note = (error: unknown) => { if (!(lastError instanceof UpstreamStatusError)) lastError = error; };
     for (const model of this.models) {
       signal.throwIfAborted();
       let response: Response;
@@ -257,19 +262,17 @@ export class CompactionBridge {
       } catch (error) {
         signal.throwIfAborted();
         log.warn('bridge-upstream-error', { model, error: error instanceof Error ? error.name : 'unknown' });
-        lastError = error;
+        note(error);
         continue;
       }
       lastStatus = response.status;
       if (!response.ok) {
         const { detail, fields } = await upstreamFailure(response);
         log.warn('bridge-upstream', { model, status: response.status, code: fields.code, type: fields.type });
-        if (fields.code === 'invalid_prompt') {
-          if (agentItem) await Bun.write(refusedFile, '');
-          throw new UpstreamStatusError(`OpenAI history restoration failed${detail ? `: ${detail}` : ''}`, response.status, fields);
-        }
-        if (response.status === 401 || response.status === 403 || response.status === 429) lastError = new UpstreamStatusError('OpenAI history restoration unavailable', response.status, fields);
-        else if (response.status >= 500) lastError = new UpstreamStatusError(`OpenAI history restoration failed${detail ? `: ${detail}` : ''}`, response.status, fields);
+        const failure = new UpstreamStatusError(`OpenAI history restoration failed${detail ? `: ${detail}` : ''}`, response.status, fields);
+        if (isRestorationRefusal(failure)) refusal ??= failure;
+        else if (response.status === 401 || response.status === 403 || response.status === 429) note(new UpstreamStatusError('OpenAI history restoration unavailable', response.status, fields));
+        else if (response.status >= 500) note(failure);
         continue;
       }
 
@@ -283,13 +286,8 @@ export class CompactionBridge {
       if (!terminal || terminal.type !== 'response.completed' || !isRecord(terminal.response) || terminal.response.status !== 'completed') {
         const failure = upstreamStreamFailure(terminal ?? { type: 'error' }, 'history restoration');
         log.warn('bridge-upstream-failed', { model, status: failure.status, code: failure.fields.code, type: failure.fields.type });
-        // OpenAI refuses the content itself; it is readable only by this account, so no other model helps.
-        if (isRestorationRefusal(failure)) {
-          // A helper message degrades to a notice, so remember it; a compaction keeps failing and may be retried later.
-          if (agentItem) await Bun.write(refusedFile, '');
-          throw failure;
-        }
-        lastError = failure;
+        if (isRestorationRefusal(failure)) refusal ??= failure;
+        else note(failure);
         continue;
       }
       if (!text.trim()) continue;
@@ -307,6 +305,11 @@ export class CompactionBridge {
       return text;
     }
 
+    if (refusal) {
+      // Every account was tried. Asking again soon gets the same answer, so remember it briefly (memory only, per credential scope).
+      this.flights.refusals?.set(refusalKey, { error: refusal, until: Date.now() + REFUSAL_TTL_MS });
+      throw refusal;
+    }
     if (lastError instanceof UpstreamStatusError) throw lastError;
     if (agentItem) {
       throw new BackendError(
@@ -317,11 +320,15 @@ export class CompactionBridge {
   }
 }
 
-const REFUSED_DETAIL = 'OpenAI previously refused to restate this content';
+const REFUSAL_TTL_MS = 60 * 60_000;
 
-/** OpenAI's content check rejected a restatement; repeating the same request gets the same answer. */
+/** OpenAI's content checks rejected the restatement itself, not the account, network or request shape. */
 const isRestorationRefusal = (error: unknown): error is UpstreamStatusError =>
-  error instanceof UpstreamStatusError && error.fields.code === 'invalid_prompt';
+  isSafetyRefusal(error) || (error instanceof UpstreamStatusError && error.fields.code === 'invalid_prompt' && /flagged|usage polic/i.test(error.message));
+
+/** A message travelling up the tree (a helper's update or report to an ancestor); a task going down stays fail-closed. */
+const isReportToAncestor = (item: ResponseInputItem): boolean =>
+  typeof item.author === 'string' && typeof item.recipient === 'string' && item.author.startsWith(`${item.recipient.replace(/\/$/, '')}/`);
 
 /** Stands in for a helper message OpenAI will not restate, so the turn goes on without it. */
 function refusedAgentText(item: ResponseInputItem): string {
@@ -348,10 +355,9 @@ export async function restoreAgentMessages(
         try {
           content.push({ type: 'input_text', text: await bridge.agentText(item, part.encrypted_content, signal) });
         } catch (error) {
-          if (!isRestorationRefusal(error)) throw error;
+          if (!isRestorationRefusal(error) || !isReportToAncestor(item)) throw error;
           log.warn('bridge-agent-refused', { author: item.author, recipient: item.recipient });
-          // The ciphertext stays (prompts show it as unreadable) so a later GPT turn on this history can still read it.
-          content.push({ type: 'input_text', text: refusedAgentText(item) }, part);
+          content.push({ type: 'input_text', text: refusedAgentText(item) });
         }
       } else {
         content.push(part);

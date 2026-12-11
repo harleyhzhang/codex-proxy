@@ -23,7 +23,7 @@ import { abortable, failureStream, transportError, transportFailureEvent } from 
 import { upstreamAdmission } from './admission';
 import { NativeAuth } from './auth';
 import { AccountUpstream, accountModel, standardPrimaryFetch, type AccountOptions } from './account-upstream';
-import { CompactionBridge, DEFAULT_BRIDGE_MODELS, dropArgumentEncryption, dropForeignReasoning, normalizeAgentPayloads, normalizeToolSearchIds, restoreAgentMessages, type BridgeFlight } from './bridge';
+import { CompactionBridge, DEFAULT_BRIDGE_MODELS, dropArgumentEncryption, dropForeignReasoning, normalizeAgentPayloads, normalizeToolSearchIds, restoreAgentMessages, type BridgeFlight, type BridgeRefusal } from './bridge';
 import { compactRequest, fallbackSummary, portableSummary, SummaryCodec } from './capsule';
 import { HistoryCache, HistoryMiss } from './history';
 import { CompletedItems, completionObserver, observeResponse } from './response-history';
@@ -232,6 +232,7 @@ export function startRouter(options: RouterOptions) {
   }
 
   const bridgeFlights = new Map<string, BridgeFlight>();
+  const bridgeRefusals = new Map<string, BridgeRefusal>();
   // The caller's own account first, then each secondary GPT account, which may have written the ciphertext.
   const primaryBridgeModels = options.bridgeModels ?? DEFAULT_BRIDGE_MODELS;
   const bridgeModels = [
@@ -247,7 +248,7 @@ export function startRouter(options: RouterOptions) {
     const scope = sha256(JSON.stringify(Array.from(forwarded.entries()).sort(([a], [b]) => a.localeCompare(b))));
     const call = (body: ResponsesBody, signal?: AbortSignal) =>
       postJson(upstreamFetch, '/responses', forwarded, body, signal ? AbortSignal.any([signal, AbortSignal.timeout(BRIDGE_TIMEOUT_MS)]) : AbortSignal.timeout(BRIDGE_TIMEOUT_MS));
-    return new CompactionBridge(codec, join(stateDir, 'bridged'), call, bridgeModels, { scope, jobs: bridgeFlights });
+    return new CompactionBridge(codec, join(stateDir, 'bridged'), call, bridgeModels, { scope, jobs: bridgeFlights, refusals: bridgeRefusals });
   };
 
   /** Validates routing, expands history and makes GPT-only content readable for the target model. */
