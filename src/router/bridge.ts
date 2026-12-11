@@ -280,10 +280,17 @@ export class CompactionBridge {
 
       let text = '';
       let terminal: StreamEvent | undefined;
-      await sseEvents(response, (event) => {
-        if (event.type === 'response.output_text.delta' && typeof event.delta === 'string') text += event.delta;
-        if (['response.completed', 'response.failed', 'response.incomplete', 'error'].includes(event.type)) terminal = event;
-      });
+      try {
+        await sseEvents(response, (event) => {
+          if (event.type === 'response.output_text.delta' && typeof event.delta === 'string') text += event.delta;
+          if (['response.completed', 'response.failed', 'response.incomplete', 'error'].includes(event.type)) terminal = event;
+        });
+      } catch (error) {
+        signal.throwIfAborted();
+        log.warn('bridge-upstream-error', { model, error: error instanceof Error ? error.name : 'unknown' });
+        note(error);
+        continue;
+      }
       signal.throwIfAborted();
       if (!terminal || terminal.type !== 'response.completed' || !isRecord(terminal.response) || terminal.response.status !== 'completed') {
         const failure = upstreamStreamFailure(terminal ?? { type: 'error' }, 'history restoration');

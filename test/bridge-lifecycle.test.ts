@@ -222,3 +222,17 @@ test('the caller account quota error outranks a later account refusal and nothin
     expect(refusals.size).toBe(0);
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
+
+test('a stream that drops mid-read moves on to the next account and keeps the caller error class', async () => {
+  const dir = await mkdtemp('/tmp/bridge-drop-'); const seen: string[] = [];
+  const dropped = () => new Response(new ReadableStream({ start(controller) { controller.enqueue(new TextEncoder().encode('data: {"type":"response.output_text.delta","delta":"x"}\n\n')); controller.error(new Error('reset')); } }));
+  const bridge = new CompactionBridge(codec, dir, async body => {
+    seen.push(String(body.model));
+    if (body.model === 'gpt-a') return new Response('{"error":{"code":"usage_limit_reached"}}', { status: 429 });
+    return body.model === 'work-gpt-a' ? dropped() : success();
+  }, ['gpt-a', 'work-gpt-a', 'work-gpt-b']);
+  try {
+    expect(await bridge.summary('gAAAA-drop')).toBe('complete summary');
+    expect(seen).toEqual(['gpt-a', 'work-gpt-a', 'work-gpt-b']);
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
